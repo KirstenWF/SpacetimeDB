@@ -1,18 +1,24 @@
-import { ConnectionId } from './connection_id';
-import { Identity } from './identity';
-import type { ColumnIndex, IndexColumns, IndexOpts } from './indexes';
-import type { UntypedSchemaDef } from './schema';
-import type { UntypedTableSchema } from './table_schema';
-import { Timestamp } from './timestamp';
+import { ConnectionId } from './connection_id.ts';
+import { Identity } from './identity.ts';
+import type {
+  ColumnIndex,
+  IndexColumns,
+  IndexOpts,
+  UnbrandedIdentity,
+} from './indexes.ts';
+import type { UntypedSchemaDef } from './schema.ts';
+import type { UntypedTableDef } from './table.ts';
+import type { UntypedTableSchema } from './table_schema.ts';
+import { Timestamp } from './timestamp.ts';
 import type {
   ColumnBuilder,
   ColumnMetadata,
   RowBuilder,
   TypeBuilder,
-} from './type_builders';
-import type { Values } from './type_util';
-import type { Bool as SatsBool } from './algebraic_type_variants';
-import { Uuid } from './uuid';
+} from './type_builders.ts';
+import type { Values } from './type_util.ts';
+import type { Bool as SatsBool } from './algebraic_type_variants.ts';
+import { Uuid } from './uuid.ts';
 
 /**
  * Helper to get the set of table names.
@@ -224,6 +230,26 @@ export type QueryBuilder<SchemaDef extends UntypedSchemaDef> = {
 } & {};
 
 /**
+ * Like `QueryBuilder`, but with declared namespaces also exposed as sub-objects.
+ * This is the type of the `tables` argument in a `subscribe` query-builder callback.
+ *
+ * Root-level tables appear as direct properties (same as `QueryBuilder`).
+ * Declared namespaces appear as sub-objects — each is itself a `QueryBuilder` for that
+ * namespace's schema, so `tables.<namespace>.<table>` is fully typed.
+ *
+ * When `SchemaDef['namespaces']` is absent or `{}`, no namespace properties appear —
+ * accessing an undeclared namespace is a compile error.
+ */
+export type NamespacedQueryBuilder<SchemaDef extends UntypedSchemaDef> =
+  QueryBuilder<SchemaDef> & {
+    readonly [NS in keyof NonNullable<SchemaDef['namespaces']>]: NonNullable<
+      SchemaDef['namespaces']
+    >[NS] extends UntypedSchemaDef
+      ? QueryBuilder<NonNullable<SchemaDef['namespaces']>[NS]>
+      : never;
+  };
+
+/**
  * A runtime reference to a table. This materializes the RowExpr for us.
  * TODO: Maybe add the full SchemaDef to the type signature depending on how joins will work.
  */
@@ -333,6 +359,42 @@ export function makeQueryBuilder<SchemaDef extends UntypedSchemaDef>(
     (qb as Record<string, TableRef<any>>)[table.accessorName] = ref;
   }
   return Object.freeze(qb) as QueryBuilder<SchemaDef>;
+}
+
+/**
+ * Builds the namespace-aware `tables` object passed to `subscribe`'s query-builder callback.
+ *
+ * Tables whose `sourceName` contains no `.` are placed at the root.
+ * Tables with a dotted `sourceName` (e.g. `"namespace.table"`) are grouped under a
+ * sub-object keyed by the namespace alias, with the part after the dot as the
+ * property key within that namespace.
+ */
+export function makeFromBuilder<SchemaDef extends UntypedSchemaDef>(
+  tables: SchemaDef['tables']
+): NamespacedQueryBuilder<SchemaDef> {
+  const result: Record<string, unknown> = Object.create(null);
+  const namespaces: Record<string, Record<string, unknown>> = Object.create(
+    null
+  );
+
+  for (const table of Object.values(tables) as UntypedTableDef[]) {
+    const dotIdx = table.sourceName.indexOf('.');
+    if (dotIdx === -1) {
+      result[table.accessorName] = createTableRefFromDef(table as any);
+    } else {
+      const ns = table.sourceName.slice(0, dotIdx);
+      const key = table.sourceName.slice(dotIdx + 1);
+      (namespaces[ns] ??= Object.create(null))[key] = createTableRefFromDef(
+        table as any
+      );
+    }
+  }
+
+  for (const [ns, nsTables] of Object.entries(namespaces)) {
+    result[ns] = Object.freeze(nsTables);
+  }
+
+  return Object.freeze(result) as unknown as NamespacedQueryBuilder<SchemaDef>;
 }
 
 function createRowExpr<TableDef extends TypedTableDef>(
@@ -462,7 +524,7 @@ export class ColumnExpression<
   }
 
   eq(
-    literal: LiteralValue & RowType<TableDef>[ColumnName]
+    literal: LiteralValue & UnbrandedIdentity<RowType<TableDef>[ColumnName]>
   ): BooleanExpr<TableDef>;
   eq<OtherCol extends ColumnExpr<any, any>>(
     value: ColumnSameSpacetime<TableDef, ColumnName, OtherCol>
@@ -477,7 +539,7 @@ export class ColumnExpression<
   }
 
   ne(
-    literal: LiteralValue & RowType<TableDef>[ColumnName]
+    literal: LiteralValue & UnbrandedIdentity<RowType<TableDef>[ColumnName]>
   ): BooleanExpr<TableDef>;
   ne<OtherCol extends ColumnExpr<any, any>>(
     value: ColumnSameSpacetime<TableDef, ColumnName, OtherCol>
@@ -492,7 +554,7 @@ export class ColumnExpression<
   }
 
   lt(
-    literal: LiteralValue & RowType<TableDef>[ColumnName]
+    literal: LiteralValue & UnbrandedIdentity<RowType<TableDef>[ColumnName]>
   ): BooleanExpr<TableDef>;
   lt<OtherCol extends ColumnExpr<any, any>>(
     value: ColumnSameSpacetime<TableDef, ColumnName, OtherCol>
@@ -507,7 +569,7 @@ export class ColumnExpression<
   }
 
   lte(
-    literal: LiteralValue & RowType<TableDef>[ColumnName]
+    literal: LiteralValue & UnbrandedIdentity<RowType<TableDef>[ColumnName]>
   ): BooleanExpr<TableDef>;
   lte<OtherCol extends ColumnExpr<any, any>>(
     value: ColumnSameSpacetime<TableDef, ColumnName, OtherCol>
@@ -522,7 +584,7 @@ export class ColumnExpression<
   }
 
   gt(
-    literal: LiteralValue & RowType<TableDef>[ColumnName]
+    literal: LiteralValue & UnbrandedIdentity<RowType<TableDef>[ColumnName]>
   ): BooleanExpr<TableDef>;
   gt<OtherCol extends ColumnExpr<any, any>>(
     value: ColumnSameSpacetime<TableDef, ColumnName, OtherCol>
@@ -537,7 +599,7 @@ export class ColumnExpression<
   }
 
   gte(
-    literal: LiteralValue & RowType<TableDef>[ColumnName]
+    literal: LiteralValue & UnbrandedIdentity<RowType<TableDef>[ColumnName]>
   ): BooleanExpr<TableDef>;
   gte<OtherCol extends ColumnExpr<any, any>>(
     value: ColumnSameSpacetime<TableDef, ColumnName, OtherCol>
@@ -879,7 +941,10 @@ function literalValueToSql(value: unknown): string {
 }
 
 function quoteIdentifier(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
+  return name
+    .split('.')
+    .map(part => `"${part.replace(/"/g, '""')}"`)
+    .join('.');
 }
 
 function isLiteralExpr<Value>(

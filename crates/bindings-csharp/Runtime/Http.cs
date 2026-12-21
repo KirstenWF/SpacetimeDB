@@ -2,11 +2,14 @@ namespace SpacetimeDB;
 
 using System;
 using System.Collections.Generic;
-using System.IO;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Text;
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
+using System.IO;
 using Internal;
 using SpacetimeDB.BSATN;
+#endif
 
 public enum HttpVersion : byte
 {
@@ -57,7 +60,7 @@ public readonly record struct HttpHeader(string Name, byte[] Value, bool IsSensi
 /// </remarks>
 public readonly record struct HttpBody(byte[] Bytes)
 {
-    public static HttpBody Empty => new(Array.Empty<byte>());
+    public static HttpBody Empty => new([]);
 
     public byte[] ToBytes() => Bytes;
 
@@ -82,7 +85,7 @@ public sealed class HttpRequest
     public HttpMethod Method { get; init; } = HttpMethod.Get;
 
     /// <summary>HTTP headers to include with the request.</summary>
-    public List<HttpHeader> Headers { get; init; } = new();
+    public List<HttpHeader> Headers { get; init; } = [];
 
     /// <summary>Request body bytes.</summary>
     public HttpBody Body { get; init; } = HttpBody.Empty;
@@ -94,9 +97,22 @@ public sealed class HttpRequest
     /// Optional timeout for the request.
     /// </summary>
     /// <remarks>
-    /// The SpacetimeDB host clamps all timeouts to a maximum of 500ms.
+    /// The SpacetimeDB host clamps all timeouts to a maximum of 180 seconds.
     /// </remarks>
     public TimeSpan? Timeout { get; init; }
+
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+    internal HttpRequest WithTimeout(TimeSpan? timeout) =>
+        new()
+        {
+            Uri = Uri,
+            Method = Method,
+            Headers = Headers,
+            Body = Body,
+            Version = Version,
+            Timeout = timeout,
+        };
+#endif
 }
 
 /// <summary>
@@ -122,9 +138,7 @@ public readonly record struct HttpResponse(
 /// </remarks>
 public sealed class HttpError(string message) : Exception(message)
 {
-    private readonly string message = message;
-
-    public override string Message => message;
+    public override string Message { get; } = message;
 }
 
 /// <summary>
@@ -142,7 +156,7 @@ public sealed class HttpError(string message) : Exception(message)
 /// </para>
 ///
 /// <para>
-/// <b>Timeouts:</b> The host clamps all HTTP timeouts to a maximum of 500ms.
+/// <b>Timeouts:</b> The host clamps all HTTP timeouts to a maximum of 180 seconds.
 /// </para>
 ///
 /// <para>
@@ -153,14 +167,27 @@ public sealed class HttpError(string message) : Exception(message)
 /// </remarks>
 public sealed class HttpClient
 {
-    private static readonly TimeSpan MaxTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan MaxTimeout = TimeSpan.FromSeconds(180);
+
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+    private readonly Func<HttpRequest, Result<HttpResponse, HttpError>>? _responder;
+
+    public HttpClient() { }
+
+    internal HttpClient(Func<HttpRequest, Result<HttpResponse, HttpError>> responder) =>
+        this._responder = responder;
+#else
+    private static byte[] responseWireBuffer = new byte[0x10_000];
+    private static byte[] responseBodyBuffer = new byte[0x10_000];
+    private static byte[] errorWireBuffer = new byte[0x10_000];
+#endif
 
     /// <summary>
     /// Send a simple <c>GET</c> request to <paramref name="uri"/> with no headers.
     /// </summary>
     /// <param name="uri">The request URI.</param>
     /// <param name="timeout">
-    /// Optional timeout for the request. The host clamps timeouts to a maximum of 500ms.
+    /// Optional timeout for the request. The host clamps timeouts to a maximum of 180 seconds.
     /// </param>
     /// <returns>
     /// <c>Ok(HttpResponse)</c> when a response was received (regardless of HTTP status code),
@@ -271,44 +298,38 @@ public sealed class HttpClient
     /// }
     /// </code>
     /// </example>
+    [SuppressMessage(
+        "Performance",
+        "CA1822",
+        Justification = "Public instance API exposed through ProcedureContext.Http."
+    )]
     public Result<HttpResponse, HttpError> Send(HttpRequest request)
     {
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        ArgumentNullException.ThrowIfNull(request);
+        return Validate(request, out var timeout) is { } error
+                ? Result<HttpResponse, HttpError>.Err(error)
+            : _responder is null
+                ? Result<HttpResponse, HttpError>.Err(
+                    new HttpError("no test HTTP responder configured")
+                )
+            : _responder(timeout == request.Timeout ? request : request.WithTimeout(timeout));
+
+#else
         // The host syscall expects BSATN-encoded spacetimedb_lib::http::Request bytes.
         // A mismatch in the wire layout can cause the host to trap during BSATN decode,
         // so the C# `Http*Wire` types must remain in lockstep with the Rust definitions.
         try
         {
-            if (string.IsNullOrEmpty(request.Uri))
-            {
-                return Result<HttpResponse, HttpError>.Err(
-                    new HttpError("URI must not be null or empty")
-                );
-            }
-
-            // The host clamps all HTTP timeouts to a maximum of 500ms.
-            // Clamp here as well to keep C# behavior aligned with the Rust docs and to reduce surprises.
-            var timeout = request.Timeout;
-            if (timeout is not null)
-            {
-                if (timeout.Value < TimeSpan.Zero)
-                {
-                    return Result<HttpResponse, HttpError>.Err(
-                        new HttpError("Timeout must not be negative")
-                    );
-                }
-
-                if (timeout.Value > MaxTimeout)
-                {
-                    timeout = MaxTimeout;
-                }
-            }
+            if (Validate(request, out var timeout) is { } error)
+                return Result<HttpResponse, HttpError>.Err(error);
 
             var requestWire = new HttpRequestWire
             {
                 Method = ToWireMethod(request.Method),
                 Headers = new HttpHeadersWire
                 {
-                    Entries = request.Headers.Select(ToWireHeader).ToArray(),
+                    Entries = [.. request.Headers.Select(ToWireHeader)],
                 },
                 Timeout = timeout is null
                     ? null
@@ -325,9 +346,9 @@ public sealed class HttpClient
 
             var status = FFI.procedure_http_request(
                 requestBytes,
-                (uint)requestBytes.Length,
+                requestBytes.Length,
                 bodyBytes,
-                (uint)bodyBytes.Length,
+                bodyBytes.Length,
                 out var out_
             );
 
@@ -335,10 +356,11 @@ public sealed class HttpClient
             {
                 case Errno.OK:
                 {
-                    var responseWireBytes = out_.A.Consume();
-                    var responseWire = FromBytes(new HttpResponseWire.BSATN(), responseWireBytes);
+                    using var responseWireStream = out_.A.Consume(ref responseWireBuffer);
+                    var responseWire = FromBytes(new HttpResponseWire.BSATN(), responseWireStream);
 
-                    var body = new HttpBody(out_.B.Consume());
+                    using var responseBodyStream = out_.B.Consume(ref responseBodyBuffer);
+                    var body = new HttpBody(responseBodyStream.ToArray());
                     var (statusCode, version, headers) = FromWireResponse(responseWire);
 
                     return Result<HttpResponse, HttpError>.Ok(
@@ -347,8 +369,8 @@ public sealed class HttpClient
                 }
                 case Errno.HTTP_ERROR:
                 {
-                    var errorWireBytes = out_.A.Consume();
-                    var err = FromBytes(new SpacetimeDB.BSATN.String(), errorWireBytes);
+                    using var errorWireStream = out_.A.Consume(ref errorWireBuffer);
+                    var err = FromBytes(new SpacetimeDB.BSATN.String(), errorWireStream);
                     return Result<HttpResponse, HttpError>.Err(new HttpError(err));
                 }
                 case Errno.WOULD_BLOCK_TRANSACTION:
@@ -370,11 +392,36 @@ public sealed class HttpClient
         {
             return Result<HttpResponse, HttpError>.Err(new HttpError(ex.ToString()));
         }
+#endif
     }
 
-    private static T FromBytes<T>(IReadWrite<T> rw, byte[] bytes)
+    // Checks a request before it is sent, in both WASM and managed test builds. The timeout
+    // is clamped to 180 seconds; the host clamps too, but doing it here keeps C# behavior
+    // aligned with the Rust docs.
+    private static HttpError? Validate(HttpRequest request, out TimeSpan? timeout)
     {
-        using var ms = new MemoryStream(bytes);
+        timeout = request.Timeout;
+        if (string.IsNullOrEmpty(request.Uri))
+        {
+            return new HttpError("URI must not be null or empty");
+        }
+
+        if (timeout < TimeSpan.Zero)
+        {
+            return new HttpError("Timeout must not be negative");
+        }
+
+        if (timeout > MaxTimeout)
+        {
+            timeout = MaxTimeout;
+        }
+
+        return null;
+    }
+
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
+    private static T FromBytes<T>(IReadWrite<T> rw, MemoryStream ms)
+    {
         using var reader = new BinaryReader(ms);
         var value = rw.Read(reader);
         if (ms.Position != ms.Length)
@@ -403,6 +450,7 @@ public sealed class HttpClient
             _ => new HttpMethodWire.Extension(m),
         };
     }
+#endif
 
     private static HttpVersionWire ToWireVersion(HttpVersion version) =>
         version switch
@@ -423,9 +471,10 @@ public sealed class HttpClient
         {
             Uri = requestWire.Uri,
             Method = FromWireMethod(requestWire.Method),
-            Headers = requestWire
-                .Headers.Entries.Select(h => new HttpHeader(h.Name, h.Value, false))
-                .ToList(),
+            Headers =
+            [
+                .. requestWire.Headers.Entries.Select(h => new HttpHeader(h.Name, h.Value, false)),
+            ],
             Body = new HttpBody(body),
             Version = FromWireVersion(requestWire.Version),
         };
@@ -436,7 +485,7 @@ public sealed class HttpClient
             {
                 Headers = new HttpHeadersWire
                 {
-                    Entries = response.Headers.Select(ToWireHeader).ToArray(),
+                    Entries = [.. response.Headers.Select(ToWireHeader)],
                 },
                 Version = ToWireVersion(response.Version),
                 Code = response.StatusCode,
@@ -471,6 +520,7 @@ public sealed class HttpClient
             _ => throw new InvalidOperationException("Invalid HTTP version returned from host"),
         };
 
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
     private static (
         ushort statusCode,
         HttpVersion version,
@@ -485,4 +535,5 @@ public sealed class HttpClient
 
         return (responseWire.Code, version, headers);
     }
+#endif
 }

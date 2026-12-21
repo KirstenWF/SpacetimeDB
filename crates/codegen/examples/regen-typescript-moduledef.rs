@@ -38,7 +38,7 @@ fn main() -> anyhow::Result<()> {
     fs::create_dir(dir)?;
 
     let module: ModuleDef = module.try_into()?;
-    generate(&module, &typescript::TypeScript, &CodegenOptions::default())
+    generate(&module, &typescript::TypeScript::default(), &CodegenOptions::default())
         .into_iter()
         .try_for_each(|OutputFile { filename, code }| {
             // Skip the index.ts since we don't need it.
@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
             if filename.starts_with("types/") {
                 return Ok(());
             }
-            let code = regex_replace!(&code, r#"from "spacetimedb";"#, r#"from "../../lib/type_builders";"#);
+            let code = regex_replace!(&code, r#"from "spacetimedb";"#, r#"from "../../lib/type_builders.ts";"#);
 
             // Elide types which are related to client-side only things
             let code = regex_replace!(&code, r"type CallReducerFlags as __CallReducerFlags,", r"");
@@ -72,6 +72,19 @@ fn main() -> anyhow::Result<()> {
             let code = regex_replace!(&code, r"SubscriptionBuilderImpl as __SubscriptionBuilderImpl,", r"");
             let code = regex_replace!(&code, r"TableCache as __TableCache,", r"");
             let code = regex_replace!(&code, r"ClientCache as __ClientCache,", r"");
+            // Fix a TypeScript type inference error (TS7022/TS7023) caused by the recursive type
+            // RawModuleDefV10 -> RawSubmoduleV10 -> RawModuleDefV10. Annotating the `module` getter
+            // with `: any` breaks the cycle without affecting other generated types.
+            let code = regex_replace!(
+                &code,
+                r"(export const RawSubmoduleV10 = [\s\S]*?)get module\(\) \{",
+                r"${1}get module(): any {"
+            );
+            let code = regex_replace!(
+                &code,
+                r"(export const RawMigrationDefV10 = [\s\S]*?)get dropped\(\) \{",
+                r"${1}get dropped(): any {"
+            );
             fs::write(dir.join(filename), code.as_bytes())
         })?;
 

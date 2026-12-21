@@ -52,17 +52,18 @@
 
 mod csharp;
 pub mod modules;
+mod template_registry;
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use spacetimedb_guard::{ensure_binaries_built, SpacetimeDbGuard};
-use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use wait_timeout::ChildExt;
 use which::which;
 
 /// Returns the remote server URL if running against a remote server.
@@ -189,6 +190,54 @@ pub fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Copies a Rust module fixture into a temporary project with a unique package name.
+pub fn copy_module_fixture(name: &str, dest: &Path) -> Result<()> {
+    let source = workspace_root().join("crates/smoketests/modules").join(name);
+    fs::create_dir_all(dest.join("src"))?;
+    for file in ["Cargo.toml", "src/lib.rs"] {
+        fs::copy(source.join(file), dest.join(file))
+            .with_context(|| format!("Failed to copy {file} from fixture {name}"))?;
+    }
+    let manifest_path = dest.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)?;
+    let package_name = Regex::new(r#"(?m)^name\s*=\s*"([^"]+)""#)?;
+    let suffix = random_string();
+    let manifest = package_name.replacen(&manifest, 1, |captures: &regex::Captures<'_>| {
+        format!("name = \"{}-{suffix}\"", &captures[1])
+    });
+    fs::write(manifest_path, manifest.as_bytes())?;
+    Ok(())
+}
+
+/// Writes a C++ module project at `dest` that builds `module_source` against the local C++ bindings.
+pub fn write_cpp_module(dest: &Path, module_source: &str) -> Result<()> {
+    let src_dir = dest.join("src");
+    fs::create_dir_all(&src_dir).context("Failed to create C++ source directory")?;
+
+    let bindings_cpp_path = workspace_root()
+        .join("crates/bindings-cpp")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let cmakelists = CPP_SMOKETEST_CMAKELISTS.replace("@SPACETIMEDB_CPP_LIBRARY_PATH@", &bindings_cpp_path);
+
+    fs::write(dest.join("CMakeLists.txt"), cmakelists).context("Failed to write C++ CMakeLists.txt")?;
+    fs::write(src_dir.join("lib.cpp"), module_source).context("Failed to write C++ module code")?;
+    Ok(())
+}
+
+/// Copies the C++ module fixture `crates/smoketests/modules/<name>/src/lib.cpp` into a
+/// module project at `dest` that builds against the local C++ bindings.
+pub fn copy_cpp_module_fixture(name: &str, dest: &Path) -> Result<()> {
+    let source = workspace_root()
+        .join("crates/smoketests/modules")
+        .join(name)
+        .join("src/lib.cpp");
+    let module_source =
+        fs::read_to_string(&source).with_context(|| format!("Failed to read C++ fixture {}", source.display()))?;
+    write_cpp_module(dest, &module_source)
+}
+
 /// Rewrites `spacetimedb` dependency in `<module_dir>/Cargo.toml` to use local workspace bindings.
 pub fn patch_module_cargo_to_local_bindings(module_dir: &Path) -> Result<()> {
     let cargo_toml_path = module_dir.join("Cargo.toml");
@@ -202,7 +251,9 @@ pub fn patch_module_cargo_to_local_bindings(module_dir: &Path) -> Result<()> {
     let patched = cargo_toml
         .lines()
         .map(|line| {
-            if line.trim_start().starts_with("spacetimedb = ") {
+            if line.trim_start().starts_with("spacetimedb = ")
+                || line.trim_start().starts_with("spacetimedb.workspace = ")
+            {
                 replacement.as_str()
             } else {
                 line
@@ -389,11 +440,28 @@ pub fn pnpm(args: &[&str], cwd: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Builds the local TypeScript bindings package.
+/// Set by the smoketest runner once it has built the TypeScript SDK, so that
+/// tests skip rebuilding it.
+pub const TYPESCRIPT_SDK_PREBUILT_ENV: &str = "SPACETIME_SMOKETEST_TS_SDK_PREBUILT";
+
+/// Builds the local TypeScript bindings package, unless the runner has already
+/// built it.
+///
+/// Tests run in parallel and share one copy of the SDK. Rebuilding it clears
+/// `dist/` while other tests may be copying it into their projects, so the
+/// runner builds it once up front, and tests only build it when run directly.
 pub fn build_typescript_sdk() -> Result<()> {
+    if std::env::var_os(TYPESCRIPT_SDK_PREBUILT_ENV).is_some() {
+        return Ok(());
+    }
+    prebuild_typescript_sdk()
+}
+
+/// Builds the local TypeScript bindings package unconditionally.
+pub fn prebuild_typescript_sdk() -> Result<()> {
     let workspace = workspace_root();
     let ts_bindings = workspace.join("crates/bindings-typescript");
-    pnpm(&["install"], &ts_bindings)?;
+    pnpm(&["--filter", "spacetimedb", "install"], &ts_bindings)?;
     pnpm(&["build"], &ts_bindings)?;
     Ok(())
 }
@@ -416,6 +484,8 @@ add_executable(lib src/lib.cpp)
 
 target_include_directories(lib PRIVATE
     ${SPACETIMEDB_CPP_LIBRARY_PATH}/include
+    # Receiver bindings from `spacetime generate`, included as <dependency_name/bindings.h>.
+    ${CMAKE_CURRENT_SOURCE_DIR}/remote_bindings
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
@@ -453,7 +523,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 endif()
 "#;
 
-fn parse_identity_from_publish_output(publish_output: &str) -> Result<String> {
+/// Extracts the database identity from a single database publication.
+pub fn parse_identity_from_publish_output(publish_output: &str) -> Result<String> {
     let re = Regex::new(r"identity: ([0-9a-fA-F]+)").unwrap();
     re.captures(publish_output)
         .and_then(|caps| caps.get(1))
@@ -616,6 +687,7 @@ impl<'a> PublishBuilder<'a> {
     }
 
     pub fn run(self) -> Result<String> {
+        let start = Instant::now();
         let PublishBuilder {
             smoketest,
             name,
@@ -628,31 +700,78 @@ impl<'a> PublishBuilder<'a> {
             source,
         } = self;
 
-        if let Some(source) = source {
+        let post_publish_step: Option<Box<dyn FnOnce() -> Result<()>>>;
+        let module_args;
+        if let Some(source) = source.as_ref() {
             let module_name = name.as_deref().context("No module name provided for source publish")?;
-            return match source.language {
-                ModuleLanguage::TypeScript => smoketest.publish_typescript_module_source_internal(
-                    &source.project_dir_name,
-                    module_name,
-                    &source.module_source,
-                    clear,
-                ),
-                ModuleLanguage::CSharp => smoketest.publish_csharp_module_source_internal(
-                    &source.project_dir_name,
-                    module_name,
-                    &source.module_source,
-                    clear,
-                ),
-                ModuleLanguage::Cpp => smoketest.publish_cpp_module_source_internal(
-                    &source.project_dir_name,
-                    module_name,
-                    &source.module_source,
-                    clear,
-                ),
-            };
+            match source.language {
+                ModuleLanguage::TypeScript => {
+                    post_publish_step = None;
+                    let module_path = smoketest.prepare_typescript_module_source_internal(
+                        &source.project_dir_name,
+                        module_name,
+                        &source.module_source,
+                    )?;
+                    module_args = vec![
+                        "--module-path".to_string(),
+                        module_path
+                            .to_str()
+                            .context("Invalid TypeScript module path")?
+                            .to_string(),
+                    ];
+                }
+                ModuleLanguage::CSharp => {
+                    let module_path = smoketest.prepare_csharp_module_source(
+                        &source.project_dir_name,
+                        module_name,
+                        &source.module_source,
+                    )?;
+                    let module_path_arg = module_path.to_str().context("Invalid C# module path")?.to_string();
+                    post_publish_step = Some(Box::new(move || csharp::verify_csharp_module_restore(&module_path)));
+                    module_args = vec![
+                        "--module-path".to_string(),
+                        module_path_arg,
+                        "--dotnet-version".to_string(),
+                        "10".to_string(),
+                    ];
+                }
+                ModuleLanguage::Cpp => {
+                    post_publish_step = None;
+                    let module_path = smoketest
+                        .prepare_cpp_module_source_internal(&source.project_dir_name, &source.module_source)?;
+                    module_args = vec![
+                        "--module-path".to_string(),
+                        module_path.to_str().context("Invalid C++ module path")?.to_string(),
+                    ];
+                }
+            }
+        } else if let Some(module_path) = smoketest.precompiled_wasm_path.as_ref() {
+            post_publish_step = None;
+            // Use pre-compiled WASM directly (no build needed)
+            eprintln!("[TIMING] spacetime build: skipped (using precompiled)");
+            module_args = vec![
+                "--bin-path".to_string(),
+                module_path
+                    .to_str()
+                    .context("Invalid precompiled module path")?
+                    .to_string(),
+            ];
+        } else {
+            post_publish_step = None;
+            // Rust is built separately to use the shared Cargo target cache; publishing the resulting WASM
+            // by path avoids rebuilding it. This is a harness optimization, not a Rust requirement.
+            module_args = vec![
+                "--bin-path".to_string(),
+                smoketest
+                    .prepare_rust_module_internal()?
+                    .to_str()
+                    .context("Invalid Rust module path")?
+                    .to_string(),
+            ];
         }
 
-        smoketest.publish_module_internal(
+        let identity = smoketest.publish_module_internal(
+            &module_args,
             name.as_deref(),
             clear,
             break_clients,
@@ -660,7 +779,15 @@ impl<'a> PublishBuilder<'a> {
             organization.as_deref(),
             force,
             stdin_input.as_deref(),
-        )
+        )?;
+
+        if let Some(post_publish_step) = post_publish_step {
+            post_publish_step()?;
+        }
+
+        eprintln!("[TIMING] publish_module total: {:?}", start.elapsed());
+
+        Ok(identity)
     }
 }
 
@@ -984,6 +1111,69 @@ pub fn noop(_ctx: &ReducerContext) {}
     }
 }
 
+/// Default limit for one spacetime CLI command. `publish` builds the module, so allow for a cold build.
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The limit for one spacetime CLI command. Set `SMOKETEST_CLI_TIMEOUT_SECS` to override it.
+fn cli_timeout() -> Duration {
+    std::env::var("SMOKETEST_CLI_TIMEOUT_SECS")
+        .ok()
+        .and_then(|secs| secs.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_CLI_TIMEOUT)
+}
+
+/// Wait for a spacetime command spawned with piped stdout and stderr.
+///
+/// Panics with the command and its partial output if it runs past [`cli_timeout`],
+/// so a stuck server request fails the test instead of hanging until the CI job times out.
+fn wait_with_timeout(mut child: std::process::Child, args: &[&str]) -> Output {
+    // Drain both pipes on threads so a full pipe cannot block the child.
+    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+
+    let timeout = cli_timeout();
+    let status = match child
+        .wait_timeout(timeout)
+        .expect("Failed to wait for spacetime command")
+    {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            // A grandchild, like a module build, can keep a pipe open after the kill.
+            // Don't let reading the partial output hang too.
+            let grace = Instant::now() + Duration::from_secs(5);
+            while !(stdout.is_finished() && stderr.is_finished()) && Instant::now() < grace {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let output = |reader: std::thread::JoinHandle<Vec<u8>>| match reader.is_finished() {
+                true => String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned(),
+                false => "<unavailable: pipe still open>".to_owned(),
+            };
+            panic!(
+                "spacetime {args:?} timed out after {timeout:?}:\nstdout: {}\nstderr: {}",
+                output(stdout),
+                output(stderr),
+            );
+        }
+    };
+    Output {
+        status,
+        stdout: stdout.join().expect("stdout reader panicked"),
+        stderr: stderr.join().expect("stderr reader panicked"),
+    }
+}
+
 impl Smoketest {
     fn cli_path(&self) -> PathBuf {
         self.cli_path.clone().unwrap_or_else(ensure_binaries_built)
@@ -1115,13 +1305,17 @@ impl Smoketest {
         let cmd_name = args.first().unwrap_or(&"unknown");
         eprintln!("[TIMING] spacetime {cmd_name}: starting at {start:?}");
 
-        let output = Command::new(&cli_path)
+        let child = Command::new(&cli_path)
             .arg("--config-path")
             .arg(&self.config_path)
             .args(args)
             .current_dir(self.project_dir.path())
-            .output()
-            .expect("Failed to execute spacetime command");
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn spacetime command");
+        let output = wait_with_timeout(child, args);
 
         eprintln!("[TIMING] spacetime {}: completed in {:?}", cmd_name, start.elapsed());
 
@@ -1154,8 +1348,10 @@ impl Smoketest {
                 .write_all(stdin_input.as_bytes())
                 .expect("Failed to write spacetime stdin");
         }
+        // Close stdin so the command sees EOF.
+        drop(child.stdin.take());
 
-        let output = child.wait_with_output().expect("Failed to wait for spacetime command");
+        let output = wait_with_timeout(child, args);
 
         let cmd_name = args.first().unwrap_or(&"unknown");
         eprintln!("[TIMING] spacetime {} (stdin): {:?}", cmd_name, start.elapsed());
@@ -1196,13 +1392,12 @@ impl Smoketest {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
-    fn publish_typescript_module_source_internal(
+    fn prepare_typescript_module_source_internal(
         &mut self,
         project_dir_name: &str,
         module_name: &str,
         module_source: &str,
-        clear: bool,
-    ) -> Result<String> {
+    ) -> Result<PathBuf> {
         let module_root = self.project_dir.path().join(project_dir_name);
         let module_root_str = module_root.to_str().context("Invalid TypeScript project path")?;
         self.spacetime(&[
@@ -1225,39 +1420,17 @@ impl Smoketest {
         let ts_bindings_path = ts_bindings.to_str().context("Invalid TypeScript bindings path")?;
         pnpm(&["install", ts_bindings_path], &module_path)?;
 
-        let module_path_str = module_path.to_str().context("Invalid TypeScript module path")?;
-        let mut publish_args = vec![
-            "publish",
-            "--server",
-            &self.server_url,
-            "--module-path",
-            module_path_str,
-            "--yes",
-        ];
-        if clear {
-            publish_args.push("--clear-database");
-        }
-        publish_args.push(module_name);
-        let publish_output = self.spacetime(&publish_args)?;
-
-        let re = Regex::new(r"identity: ([0-9a-fA-F]+)").unwrap();
-        let identity = re
-            .captures(&publish_output)
-            .and_then(|caps| caps.get(1))
-            .map(|m| m.as_str().to_string())
-            .context("Failed to parse database identity from publish output")?;
-        self.database_identity = Some(identity.clone());
-
-        Ok(identity)
+        Ok(module_path)
     }
 
-    fn publish_csharp_module_source_internal(
+    /// Creates a C# module project in `project_dir_name` (with `spacetime init`), writes
+    /// `module_source` as its `Lib.cs`, and points it at the local bindings. Returns the module path.
+    pub fn prepare_csharp_module_source(
         &mut self,
         project_dir_name: &str,
         module_name: &str,
         module_source: &str,
-        clear: bool,
-    ) -> Result<String> {
+    ) -> Result<PathBuf> {
         let module_root = self.project_dir.path().join(project_dir_name);
         let module_root_str = module_root.to_str().context("Invalid C# project path")?;
         self.spacetime(&[
@@ -1276,70 +1449,13 @@ impl Smoketest {
         fs::write(module_path.join("Lib.cs"), module_source).context("Failed to write C# module code")?;
         csharp::prepare_csharp_module(&module_path)?;
 
-        let module_path_str = module_path.to_str().context("Invalid C# module path")?;
-        let mut publish_args = vec![
-            "publish",
-            "--server",
-            &self.server_url,
-            "--module-path",
-            module_path_str,
-            "--dotnet-version",
-            "10",
-            "--yes",
-        ];
-        if clear {
-            publish_args.push("--clear-database");
-        }
-        publish_args.push(module_name);
-        let publish_output = self.spacetime(&publish_args)?;
-        csharp::verify_csharp_module_restore(&module_path)?;
-
-        let identity = parse_identity_from_publish_output(&publish_output)?;
-        self.database_identity = Some(identity.clone());
-
-        Ok(identity)
+        Ok(module_path)
     }
 
-    fn publish_cpp_module_source_internal(
-        &mut self,
-        project_dir_name: &str,
-        module_name: &str,
-        module_source: &str,
-        clear: bool,
-    ) -> Result<String> {
+    fn prepare_cpp_module_source_internal(&mut self, project_dir_name: &str, module_source: &str) -> Result<PathBuf> {
         let module_path = self.project_dir.path().join(project_dir_name);
-        let src_dir = module_path.join("src");
-        fs::create_dir_all(&src_dir).context("Failed to create C++ source directory")?;
-
-        let bindings_cpp_path = workspace_root()
-            .join("crates/bindings-cpp")
-            .display()
-            .to_string()
-            .replace('\\', "/");
-        let cmakelists = CPP_SMOKETEST_CMAKELISTS.replace("@SPACETIMEDB_CPP_LIBRARY_PATH@", &bindings_cpp_path);
-
-        fs::write(module_path.join("CMakeLists.txt"), cmakelists).context("Failed to write C++ CMakeLists.txt")?;
-        fs::write(src_dir.join("lib.cpp"), module_source).context("Failed to write C++ module code")?;
-
-        let module_path_str = module_path.to_str().context("Invalid C++ module path")?;
-        let mut publish_args = vec![
-            "publish",
-            "--server",
-            &self.server_url,
-            "--module-path",
-            module_path_str,
-            "--yes",
-        ];
-        if clear {
-            publish_args.push("--clear-database");
-        }
-        publish_args.push(module_name);
-        let publish_output = self.spacetime(&publish_args)?;
-
-        let identity = parse_identity_from_publish_output(&publish_output)?;
-        self.database_identity = Some(identity.clone());
-
-        Ok(identity)
+        write_cpp_module(&module_path, module_source)?;
+        Ok(module_path)
     }
 
     /// Writes new module code to the project.
@@ -1437,7 +1553,12 @@ log = "0.4"
             .current_dir(self.project_dir.path())
             .env("CARGO_TARGET_DIR", shared_target_dir());
 
-        let output = cmd.output().expect("Failed to execute spacetime build");
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn spacetime build");
+        let output = wait_with_timeout(child, &["build", "--module-path", project_path]);
         eprintln!("[TIMING] spacetime build: {:?}", start.elapsed());
         output
     }
@@ -1446,7 +1567,52 @@ log = "0.4"
         PublishBuilder::new(self)
     }
 
-    /// Publishes the module and stores the database identity.
+    /// Builds the Rust module from the current module code, and returns the path of its WASM.
+    ///
+    /// Each build of this project overwrites the same file, so read it before the next build.
+    pub fn build_rust_module(&self) -> Result<PathBuf> {
+        self.prepare_rust_module_internal()
+    }
+
+    /// Builds the Rust module using the target directory shared by smoketests.
+    ///
+    /// The caller publishes the resulting WASM with `--bin-path` to avoid a second build. Rust modules
+    /// could instead use `--module-path` if the publish command inherited this shared target directory.
+    fn prepare_rust_module_internal(&self) -> Result<PathBuf> {
+        // Build the WASM module from source
+        let project_path = self.project_dir.path().to_str().unwrap();
+        let build_start = Instant::now();
+        let cli_path = self.cli_path();
+        let target_dir = shared_target_dir();
+
+        let mut build_cmd = Command::new(&cli_path);
+        build_cmd
+            .args(["build", "--module-path", project_path])
+            .current_dir(self.project_dir.path())
+            .env("CARGO_TARGET_DIR", &target_dir);
+
+        let child = build_cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn spacetime build");
+        let build_output = wait_with_timeout(child, &["build", "--module-path", project_path]);
+        eprintln!("[TIMING] spacetime build: {:?}", build_start.elapsed());
+
+        if !build_output.status.success() {
+            bail!(
+                "spacetime build failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&build_output.stdout),
+                String::from_utf8_lossy(&build_output.stderr)
+            );
+        }
+
+        // Construct the wasm path using the unique module name
+        let wasm_filename = format!("{}.wasm", self.module_name);
+        Ok(target_dir.join("wasm32-unknown-unknown/release").join(wasm_filename))
+    }
+
+    /// Publishes the prepared module and stores the database identity.
     ///
     /// If `name` is provided, the database will be published with that name.
     /// If `clear` is true, the database will be cleared before publishing.
@@ -1458,6 +1624,7 @@ log = "0.4"
     #[allow(clippy::too_many_arguments)]
     fn publish_module_internal(
         &mut self,
+        module_args: &[String],
         name: Option<&str>,
         clear: bool,
         break_clients: bool,
@@ -1466,46 +1633,10 @@ log = "0.4"
         force: Option<&str>,
         stdin_input: Option<&str>,
     ) -> Result<String> {
-        let start = Instant::now();
-
-        // Determine the WASM path - either precompiled or build it
-        let wasm_path_str = if let Some(ref precompiled_path) = self.precompiled_wasm_path {
-            // Use pre-compiled WASM directly (no build needed)
-            eprintln!("[TIMING] spacetime build: skipped (using precompiled)");
-            precompiled_path.to_str().unwrap().to_string()
-        } else {
-            // Build the WASM module from source
-            let project_path = self.project_dir.path().to_str().unwrap().to_string();
-            let build_start = Instant::now();
-            let cli_path = self.cli_path();
-            let target_dir = shared_target_dir();
-
-            let mut build_cmd = Command::new(&cli_path);
-            build_cmd
-                .args(["build", "--module-path", &project_path])
-                .current_dir(self.project_dir.path())
-                .env("CARGO_TARGET_DIR", &target_dir);
-
-            let build_output = build_cmd.output().expect("Failed to execute spacetime build");
-            eprintln!("[TIMING] spacetime build: {:?}", build_start.elapsed());
-
-            if !build_output.status.success() {
-                bail!(
-                    "spacetime build failed:\nstdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&build_output.stdout),
-                    String::from_utf8_lossy(&build_output.stderr)
-                );
-            }
-
-            // Construct the wasm path using the unique module name
-            let wasm_filename = format!("{}.wasm", self.module_name);
-            let wasm_path = target_dir.join("wasm32-unknown-unknown/release").join(&wasm_filename);
-            wasm_path.to_str().unwrap().to_string()
-        };
-
-        // Now publish with --bin-path to skip rebuild
         let publish_start = Instant::now();
-        let mut args = vec!["publish", "--server", &self.server_url, "--bin-path", &wasm_path_str];
+        let mut args = vec!["publish", "--server", &self.server_url];
+        args.extend(module_args.iter().map(String::as_str));
+
         let force_arg;
         if let Some(force) = force {
             force_arg = format!("--yes={force}");
@@ -1543,7 +1674,6 @@ log = "0.4"
             "[TIMING] spacetime publish (after build): {:?}",
             publish_start.elapsed()
         );
-        eprintln!("[TIMING] publish_module total: {:?}", start.elapsed());
 
         parse_identity_from_publish_output(&output).inspect(|identity| {
             self.database_identity = Some(identity.clone());
@@ -1556,7 +1686,15 @@ log = "0.4"
     pub fn call(&self, name: &str, args: &[&str]) -> Result<String> {
         let identity = self.database_identity.as_ref().context("No database published")?;
 
-        let mut cmd_args = vec!["call", "--server", &self.server_url, "--", identity.as_str(), name];
+        let mut cmd_args = vec![
+            "call",
+            "--no-config",
+            "--server",
+            &self.server_url,
+            "--",
+            identity.as_str(),
+            name,
+        ];
         cmd_args.extend(args);
 
         self.spacetime(&cmd_args)
@@ -1566,7 +1704,15 @@ log = "0.4"
     pub fn call_output(&self, name: &str, args: &[&str]) -> Output {
         let identity = self.database_identity.as_ref().expect("No database published");
 
-        let mut cmd_args = vec!["call", "--server", &self.server_url, "--", identity.as_str(), name];
+        let mut cmd_args = vec![
+            "call",
+            "--no-config",
+            "--server",
+            &self.server_url,
+            "--",
+            identity.as_str(),
+            name,
+        ];
         cmd_args.extend(args);
 
         self.spacetime_cmd(&cmd_args)
@@ -1578,6 +1724,7 @@ log = "0.4"
 
         let mut cmd_args = vec![
             "call",
+            "--no-config",
             "--anonymous",
             "--server",
             &self.server_url,
@@ -1597,7 +1744,7 @@ log = "0.4"
         self.spacetime(&["describe", "--server", &self.server_url, identity.as_str()])
     }
 
-    /// Describes the database schema anonymously (requires --json).
+    /// Describes the database schema anonymously, passing `--json` for JSON output.
     pub fn describe_anon(&self) -> Result<String> {
         let identity = self.database_identity.as_ref().context("No database published")?;
 
@@ -1959,6 +2106,33 @@ fn normalize_whitespace(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_module_fixtures_have_distinct_wasm_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let target_names: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|directory| {
+                let module_dir = temp.path().join(directory);
+                copy_module_fixture("idc-receiver", &module_dir).unwrap();
+                patch_module_cargo_to_local_bindings(&module_dir).unwrap();
+                let metadata = cargo_metadata::MetadataCommand::new()
+                    .manifest_path(module_dir.join("Cargo.toml"))
+                    .no_deps()
+                    .exec()
+                    .unwrap();
+                let package = metadata.root_package().unwrap();
+                package
+                    .targets
+                    .iter()
+                    .find(|target| target.crate_types.iter().any(|kind| kind == "cdylib"))
+                    .unwrap()
+                    .name
+                    .clone()
+            })
+            .collect();
+        assert_ne!(target_names[0], target_names[1]);
+    }
 
     #[test]
     fn test_normalize_whitespace() {

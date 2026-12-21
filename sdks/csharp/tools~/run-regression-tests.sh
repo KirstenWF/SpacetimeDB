@@ -9,6 +9,8 @@ SDK_PATH="$(realpath "$SDK_PATH")"
 STDB_PATH="$SDK_PATH/../.."
 SPACETIMEDB_SERVER_URL="${SPACETIMEDB_SERVER_URL:-local}"
 
+cd "$STDB_PATH"
+
 DOTNET_VERSIONS=("$@")
 if [ ${#DOTNET_VERSIONS[@]} -eq 0 ]; then
     DOTNET_VERSIONS=(8 10)
@@ -90,17 +92,15 @@ configure_csharp_modules_sdk() {
 run_client() {
     local dir="$1"
     local dotnet_version="$2"
+    shift 2
     if [ "$dotnet_version" = "10" ]; then
-        (cd "$dir" && EXPERIMENTAL_WASM_AOT=1 dotnet run -c Debug)
+        (cd "$dir" && SPACETIMEDB_WASM_AOT=1 dotnet run -c Debug "$@")
     else
-        (cd "$dir" && env -u EXPERIMENTAL_WASM_AOT dotnet run -c Debug)
+        (cd "$dir" && env -u SPACETIMEDB_WASM_AOT dotnet run -c Debug "$@")
     fi
 }
 
 trap restore_global_jsons EXIT
-
-# Build and run SpacetimeDB server
-cargo build --manifest-path "$STDB_PATH/crates/standalone/Cargo.toml"
 
 for dotnet_version in "${DOTNET_VERSIONS[@]}"; do
     echo "Running C# regression tests with .NET $dotnet_version"
@@ -111,13 +111,13 @@ for dotnet_version in "${DOTNET_VERSIONS[@]}"; do
     "$SDK_PATH/tools~/gen-regression-tests.sh" "$dotnet_version"
 
     # Publish module for btree test
-    cargo run --manifest-path "$STDB_PATH/crates/cli/Cargo.toml" -- publish --dotnet-version "$dotnet_version" -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$SDK_PATH/examples~/regression-tests/server" btree-repro
+    cargo spacetime publish --dotnet-version "$dotnet_version" -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$SDK_PATH/examples~/regression-tests/server" btree-repro
 
     # Publish module for republishing module test
-    cargo run --manifest-path "$STDB_PATH/crates/cli/Cargo.toml" -- publish --dotnet-version "$dotnet_version" -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$SDK_PATH/examples~/regression-tests/republishing/server-initial" republish-test
-    cargo run --manifest-path "$STDB_PATH/crates/cli/Cargo.toml" call --server "$SPACETIMEDB_SERVER_URL" republish-test insert 1
-    cargo run --manifest-path "$STDB_PATH/crates/cli/Cargo.toml" -- publish --dotnet-version "$dotnet_version" --server "$SPACETIMEDB_SERVER_URL" -p "$SDK_PATH/examples~/regression-tests/republishing/server-republish" --break-clients republish-test
-    cargo run --manifest-path "$STDB_PATH/crates/cli/Cargo.toml" call --server "$SPACETIMEDB_SERVER_URL" republish-test insert 2
+    cargo spacetime publish --dotnet-version "$dotnet_version" -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$SDK_PATH/examples~/regression-tests/republishing/server-initial" republish-test
+    cargo spacetime call --server "$SPACETIMEDB_SERVER_URL" republish-test insert 1
+    cargo spacetime publish --dotnet-version "$dotnet_version" --server "$SPACETIMEDB_SERVER_URL" -p "$SDK_PATH/examples~/regression-tests/republishing/server-republish" --break-clients republish-test
+    cargo spacetime call --server "$SPACETIMEDB_SERVER_URL" republish-test insert 2
 
     echo "Cleanup obj~ folders generated in $SDK_PATH/examples~/regression-tests/procedure-client"
     # There is a bug in the code generator that creates obj~ folders in the output directory using a Rust project.
@@ -125,10 +125,21 @@ for dotnet_version in "${DOTNET_VERSIONS[@]}"; do
     rm -rf "$SDK_PATH/examples~/regression-tests/procedure-client/module_bindings"/*/obj~
 
     # Publish module for procedure tests
-    cargo run --manifest-path "$STDB_PATH/crates/cli/Cargo.toml" -- publish --dotnet-version "$dotnet_version" -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$STDB_PATH/modules/sdk-test-procedure" procedure-tests
+    cargo spacetime publish --dotnet-version "$dotnet_version" -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$STDB_PATH/modules/sdk-test-procedure" procedure-tests
 
     # Run clients against the modules published with this .NET version.
     run_client "$SDK_PATH/examples~/regression-tests/client" "$dotnet_version"
     run_client "$SDK_PATH/examples~/regression-tests/republishing/client" "$dotnet_version"
     run_client "$SDK_PATH/examples~/regression-tests/procedure-client" "$dotnet_version"
+
+    if [ "$dotnet_version" = "10" ]; then
+        # The module needs .NET 10; test its C# 9 bindings on both client runtimes.
+        for client_version in 8 10; do
+            echo "Running namespace client with .NET $client_version against the .NET 10 module"
+            cargo spacetime publish --dotnet-version 10 -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$STDB_PATH/modules/namespace-test-cs" namespace-tests
+            run_client "$SDK_PATH/examples~/regression-tests/namespaces" "$client_version" --framework "net$client_version.0"
+            cargo spacetime publish --dotnet-version 10 -c -y --server "$SPACETIMEDB_SERVER_URL" -p "$STDB_PATH/modules/nested-namespace-test-cs" nested-namespace-tests
+            run_client "$SDK_PATH/examples~/regression-tests/nested-namespaces" "$client_version" --framework "net$client_version.0"
+        done
+    fi
 done

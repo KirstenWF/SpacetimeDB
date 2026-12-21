@@ -4,7 +4,6 @@ use std::time::Duration;
 use crate::db::sql::ast::SchemaViewer;
 use crate::energy::FunctionBudget;
 use crate::error::DBError;
-use crate::estimation::{check_row_limit, estimate_rows_scanned};
 use crate::host::module_host::{
     DatabaseUpdate, EventStatus, ModuleEvent, ModuleFunctionCall, RefInstance, ViewCallResult, ViewOutcome,
     WasmInstance,
@@ -22,6 +21,7 @@ use spacetimedb_lib::identity::AuthCtx;
 use spacetimedb_lib::metrics::ExecutionMetrics;
 use spacetimedb_lib::Timestamp;
 use spacetimedb_lib::{AlgebraicType, ProductType, ProductValue};
+use spacetimedb_query::estimation::{check_row_limit, estimate_rows_scanned};
 use spacetimedb_query::{compile_sql_stmt, execute_dml_stmt, execute_select_stmt};
 use spacetimedb_sats::raw_identifier::RawIdentifier;
 use tokio::sync::oneshot;
@@ -101,7 +101,7 @@ fn run_inner<I: WasmInstance>(
                 None => (tx, false),
             };
 
-            let (tx_data, tx_metrics_mut, tx) = db.commit_tx_downgrade(tx, Workload::Sql);
+            let (tx_data, tx_metrics_mut, tx) = db.commit_tx_downgrade(tx, Workload::Sql)?;
 
             let (tx_offset_send, tx_offset) = oneshot::channel();
             // Release the tx on drop, so that we record metrics
@@ -145,6 +145,19 @@ fn run_inner<I: WasmInstance>(
             // An extra layer of auth is required for DML
             if !auth.has_write_access() {
                 return Err(anyhow!("Caller {} is not authorized to run SQL DML statements", auth.caller()).into());
+            }
+            if stmt.table_id() == spacetimedb_datastore::system_tables::ST_ENV_ID {
+                return Err(anyhow!("Database environment variables can only be changed by publishing").into());
+            }
+            if matches!(
+                stmt.table_id(),
+                spacetimedb_datastore::system_tables::ST_FILE_ID
+                    | spacetimedb_datastore::system_tables::ST_FILE_STAGED_ID
+                    | spacetimedb_datastore::system_tables::ST_UPLOAD_ID
+                    | spacetimedb_datastore::system_tables::ST_FILE_DELETED_ID
+                    | spacetimedb_datastore::system_tables::ST_FILE_STORAGE_ID
+            ) {
+                return Err(anyhow!("Files can only be changed through File Storage").into());
             }
 
             // Evaluate the mutation
@@ -209,7 +222,7 @@ fn run_inner<I: WasmInstance>(
                 request_id: None,
                 timer: None,
             };
-            let res = commit_and_broadcast_event(&subs.unwrap(), None, event, tx);
+            let res = commit_and_broadcast_event(&subs.unwrap(), None, event, tx)?;
             Ok((
                 SqlResult {
                     tx_offset: res.tx_offset,
@@ -236,12 +249,119 @@ pub(crate) mod tests {
     use spacetimedb_lib::bsatn::ToBsatn;
     use spacetimedb_lib::db::auth::{StAccess, StTableType};
     use spacetimedb_lib::error::{ResultTest, TestError};
-    use spacetimedb_lib::{AlgebraicValue, Identity};
+    use spacetimedb_lib::{AlgebraicValue, Identity, ScheduleAt, TimeDuration};
     use spacetimedb_primitives::{col_list, ColId, TableId};
     use spacetimedb_sats::{product, AlgebraicType, ArrayValue, ProductType};
     use spacetimedb_schema::identifier::Identifier;
-    use spacetimedb_schema::schema::{ColumnSchema, TableSchema};
+    use spacetimedb_schema::reducer_name::ReducerName;
+    use spacetimedb_schema::schema::{ColumnSchema, OutboxSchema, ScheduleSchema, TableSchema};
     use spacetimedb_schema::table_name::TableName;
+
+    #[test]
+    fn environment_sql_is_read_only_including_for_owner() {
+        use spacetimedb_lib::environment::{EnvVarType, EnvironmentDeclaration, EnvironmentSchema};
+        use spacetimedb_lib::identity::SqlPermission;
+        use std::collections::BTreeMap;
+        let db = TestDB::in_memory().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let owner = AuthCtx::for_current(Identity::ZERO);
+        let viewer = AuthCtx::with_permissions(
+            Identity::ONE,
+            Arc::new(|permission| matches!(permission, SqlPermission::Read(_))),
+        );
+        let outsider = AuthCtx::new(Identity::ZERO, Identity::ONE);
+        let value = "secret-marker";
+        let schema = EnvironmentSchema::new(vec![EnvironmentDeclaration {
+            name: "TOKEN".into(),
+            ty: EnvVarType::String,
+            optional: false,
+        }])
+        .unwrap();
+        db.with_auto_commit(Workload::ForTests, |tx| {
+            crate::db::environment::replace(&db, tx, &schema, &BTreeMap::from([("TOKEN".into(), value.into())]))
+        })
+        .unwrap();
+        let execute = |statement: &str, auth: AuthCtx| {
+            runtime.block_on(run(db.clone(), statement.to_string(), auth, None, None, &mut vec![]))
+        };
+        assert_eq!(
+            execute("SELECT value FROM st_env WHERE key = 'TOKEN'", viewer.clone())
+                .unwrap()
+                .rows,
+            vec![product![value]]
+        );
+        assert!(execute("SELECT * FROM st_env", outsider.clone()).is_err());
+        for auth in [owner.clone(), viewer, outsider] {
+            for statement in [
+                "SET env.TOKEN = 'forbidden'",
+                "DELETE env.TOKEN",
+                "INSERT INTO st_env (key, value) VALUES ('BYPASS', 'value')",
+                "UPDATE st_env SET value = 'bypass'",
+                "DELETE FROM st_env",
+            ] {
+                assert!(
+                    execute(statement, auth.clone()).is_err(),
+                    "unexpectedly accepted {statement}"
+                );
+            }
+        }
+        // Rejected writes must release their transactions and preserve data.
+        assert_eq!(
+            execute("SELECT value FROM st_env WHERE key = 'TOKEN'", owner)
+                .unwrap()
+                .rows,
+            vec![product![value]]
+        );
+    }
+
+    #[test]
+    fn file_tables_are_private_and_read_only_including_for_owner() {
+        let db = TestDB::in_memory().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let owner = AuthCtx::for_current(Identity::ZERO);
+        let outsider = AuthCtx::new(Identity::ZERO, Identity::ONE);
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::db::files::DatabaseFiles::new(
+            std::sync::Arc::new(crate::db::files::LocalFileStore::open(dir.path()).unwrap()),
+            spacetimedb_runtime::Handle::tokio(runtime.handle().clone()),
+            Default::default(),
+        );
+        db.with_auto_commit(Workload::ForTests, |tx| -> Result<_, DBError> {
+            let now = spacetimedb_lib::Timestamp::UNIX_EPOCH;
+            crate::db::files::create_file(&files, tx, b"bytes", None, now)?;
+            let deleted = crate::db::files::create_file(&files, tx, b"deleted", None, now)?;
+            crate::db::files::delete_file(&db, tx, deleted.id_unchecked())
+        })
+        .unwrap();
+        let execute = |statement: &str, auth: AuthCtx| {
+            runtime.block_on(run(db.clone(), statement.to_string(), auth, None, None, &mut vec![]))
+        };
+        // Rows hold read secrets, so only the owner may read them. `st_file` lists only live files.
+        assert_eq!(execute("SELECT * FROM st_file", owner.clone()).unwrap().rows.len(), 1);
+        assert_eq!(
+            execute("SELECT * FROM st_file_deleted", owner.clone())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert!(execute("SELECT * FROM st_file", outsider.clone()).is_err());
+        assert!(execute("SELECT * FROM st_file_deleted", outsider.clone()).is_err());
+        assert!(execute("SELECT * FROM st_file_staged", outsider).is_err());
+        // Not even the owner may change them, since the host tracks which hashes are live.
+        for statement in [
+            "DELETE FROM st_file",
+            "UPDATE st_file SET size = 0",
+            "DELETE FROM st_file_staged",
+            "DELETE FROM st_file_deleted",
+        ] {
+            assert!(
+                execute(statement, owner.clone()).is_err(),
+                "unexpectedly accepted {statement}"
+            );
+        }
+        assert_eq!(execute("SELECT * FROM st_file", owner).unwrap().rows.len(), 1);
+    }
 
     /// Short-cut for simplify test execution
     pub(crate) fn run_for_testing(db: &Arc<RelationalDB>, sql_text: &str) -> Result<Vec<ProductValue>, DBError> {
@@ -340,6 +460,7 @@ pub(crate) mod tests {
                 None,
                 false,
                 None,
+                None,
             ),
         )?;
         let schema = db.schema_for_table_mut(tx, table_id)?;
@@ -365,6 +486,69 @@ pub(crate) mod tests {
         Ok((stdb, TestRows { data: rows }))
     }
 
+    fn create_outbox_table() -> ResultTest<(TestDB, TableId)> {
+        let stdb = TestDB::durable()?;
+        let table_id = with_auto_commit(&stdb, |tx| {
+            let mut schema = TableSchema::new(
+                TableId::SENTINEL,
+                TableName::for_test("outbound"),
+                None,
+                vec![
+                    ColumnSchema::for_test(0, "msg_id", AlgebraicType::U64),
+                    ColumnSchema::for_test(1, "target", AlgebraicType::identity()),
+                ],
+                vec![],
+                vec![],
+                vec![],
+                StTableType::User,
+                StAccess::Public,
+                None,
+                Some(ColId(0)),
+                false,
+                None,
+                None,
+            );
+            schema.outbox = Some(OutboxSchema {
+                remote_reducer: ReducerName::for_test("receive"),
+                target_column: ColId(1),
+                arg_columns: vec![],
+                on_result_reducer: None,
+                signature_hash: spacetimedb_lib::Hash::ZERO,
+            });
+            stdb.create_table(tx, schema)
+        })?;
+        Ok((stdb, table_id))
+    }
+
+    fn create_scheduled_table() -> ResultTest<(TestDB, TableId)> {
+        let stdb = TestDB::durable()?;
+        let table_id = with_auto_commit(&stdb, |tx| {
+            stdb.create_table(
+                tx,
+                TableSchema::new(
+                    TableId::SENTINEL,
+                    TableName::for_test("scheduled"),
+                    None,
+                    vec![
+                        ColumnSchema::for_test(0, "id", AlgebraicType::U64),
+                        ColumnSchema::for_test(1, "at", ScheduleAt::get_type()),
+                    ],
+                    vec![],
+                    vec![],
+                    vec![],
+                    StTableType::User,
+                    StAccess::Public,
+                    Some(ScheduleSchema::for_test("schedule", "reducer", 1)),
+                    Some(ColId(0)),
+                    false,
+                    None,
+                    None,
+                ),
+            )
+        })?;
+        Ok((stdb, table_id))
+    }
+
     fn create_identity_table(table_name: &str) -> ResultTest<(TestDB, TestRows)> {
         let stdb = TestDB::durable()?;
         let head = ProductType::from([("identity", AlgebraicType::identity())]);
@@ -375,6 +559,42 @@ pub(crate) mod tests {
         })?;
 
         Ok((stdb, TestRows { data: rows }))
+    }
+
+    #[test]
+    fn where_clauses_filter_on_file_refs_and_ids() -> anyhow::Result<()> {
+        use spacetimedb_lib::{FileId, FileRef};
+        let db = TestDB::durable()?;
+        let schema = [("file", AlgebraicType::file_ref()), ("id", AlgebraicType::file_id())];
+        let table_id = db.create_table_for_test("docs", &schema, &[])?;
+        let small = FileRef::new(FileId(5), 0);
+        let large = FileRef::new(FileId(u128::MAX), u128::MAX);
+        let row = |file: FileRef| product![file, file.id_unchecked()];
+        insert_rows(&db, table_id, vec![row(small), row(large)])?;
+
+        for (sql, expected) in [
+            (format!("SELECT * FROM docs WHERE file = 0x{large}"), row(large)),
+            ("SELECT * FROM docs WHERE file = 0x5".to_owned(), row(small)),
+            (
+                format!("SELECT * FROM docs WHERE id = 0x{}", large.id_unchecked()),
+                row(large),
+            ),
+            ("SELECT * FROM docs WHERE id != 0x5".to_owned(), row(large)),
+            // Decimal is the integer value, as query builders that see a plain integer write it.
+            ("SELECT * FROM docs WHERE id = 5".to_owned(), row(small)),
+            ("SELECT * FROM docs WHERE file = 5".to_owned(), row(small)),
+            (format!("SELECT * FROM docs WHERE id = {}", u128::MAX), row(large)),
+        ] {
+            assert_eq!(run_for_testing(&db, &sql)?, vec![expected], "{sql}");
+        }
+        // DML reads number literals the same way.
+        run_for_testing(&db, "INSERT INTO docs (file, id) VALUES (7, 7)")?;
+        let seven = FileRef::new(FileId(7), 0);
+        assert_eq!(
+            run_for_testing(&db, "SELECT * FROM docs WHERE id = 0x7")?,
+            vec![row(seven)]
+        );
+        Ok(())
     }
 
     #[test]
@@ -1157,6 +1377,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_not_equal() -> ResultTest<()> {
+        let (db, _) = create_data(3)?;
+
+        for op in ["<>", "!="] {
+            let mut result = run_for_testing(
+                &db,
+                &format!("SELECT inventory_id FROM inventory WHERE inventory_id {op} 2"),
+            )?;
+
+            result.sort();
+
+            assert_eq!(result, vec![product![1u64], product![3u64]], "Inventory with {op}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_or() -> ResultTest<()> {
         let (db, _) = create_data(2)?;
 
@@ -1387,6 +1624,56 @@ pub(crate) mod tests {
             .map(|x| x.field_as_str(1, None).unwrap().to_string())
             .collect();
         assert_eq!(vec!["c3"; 3], updated);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_sql_dml_rejects_outbox_tables() -> ResultTest<()> {
+        let (db, table_id) = create_outbox_table()?;
+        insert_rows(&db, table_id, [product![1u64, Identity::ZERO]]).unwrap();
+        let target = "0".repeat(63) + "1";
+
+        for sql in [
+            format!("INSERT INTO outbound (msg_id, target) VALUES (2, 0x{target})"),
+            format!("UPDATE outbound SET target = 0x{target} WHERE msg_id = 1"),
+            "DELETE FROM outbound WHERE msg_id = 1".to_string(),
+        ] {
+            let err = run_for_testing(&db, &sql).unwrap_err().to_string();
+            assert!(
+                err.contains("SQL writes to outbox tables are not supported"),
+                "expected `{err}` to reject SQL writes to outbox tables"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_sql_dml_rejects_scheduled_tables() -> ResultTest<()> {
+        let (db, table_id) = create_scheduled_table()?;
+        insert_rows(
+            &db,
+            table_id,
+            [product![
+                1u64,
+                spacetimedb_sats::algebraic_value::ser::value_serialize(&ScheduleAt::Interval(
+                    TimeDuration::from_micros(42)
+                ))
+            ]],
+        )
+        .unwrap();
+
+        for sql in [
+            "UPDATE scheduled SET id = 2 WHERE id = 1".to_string(),
+            "DELETE FROM scheduled WHERE id = 1".to_string(),
+        ] {
+            let err = run_for_testing(&db, &sql).unwrap_err().to_string();
+            assert!(
+                err.contains("SQL writes to scheduled tables are not supported"),
+                "expected `{err}` to reject SQL writes to scheduled tables"
+            );
+        }
 
         Ok(())
     }

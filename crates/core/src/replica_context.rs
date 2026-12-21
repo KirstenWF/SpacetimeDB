@@ -1,6 +1,7 @@
 use spacetimedb_commitlog::SizeOnDisk;
 
 use super::database_logger::DatabaseLogger;
+use crate::config::ModuleHttpConfig;
 use crate::db::relational_db::RelationalDB;
 use crate::error::DBError;
 use crate::messages::control_db::Database;
@@ -9,6 +10,7 @@ use crate::subscription::module_subscription_actor::ModuleSubscriptions;
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub type Result<T> = anyhow::Result<T>;
 
@@ -20,6 +22,8 @@ pub struct ReplicaContext {
     pub logger: Arc<DatabaseLogger>,
     pub subscriptions: ModuleSubscriptions,
     pub module_instance_memory_tracker: ModuleInstanceMemoryTracker,
+    pub module_http: ModuleHttpConfig,
+    pub procedures_running: CancellationToken,
 }
 
 impl ReplicaContext {
@@ -43,7 +47,7 @@ impl ReplicaContext {
             durability: self
                 .durability_size_on_disk()
                 .inspect_err(|e| {
-                    log::error!(
+                    log::warn!(
                         "database={} replica={}: failed to obtain durability size on disk: {:#}",
                         self.database.database_identity,
                         self.replica_id,
@@ -54,7 +58,7 @@ impl ReplicaContext {
             logs: self
                 .log_file_size()
                 .inspect_err(|e| {
-                    log::error!(
+                    log::warn!(
                         "database={} replica={}: failed to obtain log file size: {:#}",
                         self.database.database_identity,
                         self.replica_id,

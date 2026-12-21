@@ -1,5 +1,5 @@
 ---
-title: File Storage
+title: Storing Files in Tables
 slug: /tables/file-storage
 ---
 
@@ -8,11 +8,17 @@ import TabItem from '@theme/TabItem';
 import { CppModuleVersionNotice } from "@site/src/components/CppModuleVersionNotice";
 
 
+:::note
+Rust modules have built-in [File Storage](../00350-file-storage.md), which keeps files outside your tables and handles uploads and downloads for you.
+Use it instead of the patterns on this page.
+This page covers TypeScript, C# and C++ modules, which don't support File Storage yet.
+:::
+
 SpacetimeDB can store binary data directly in table columns, making it suitable for files, images, and other blobs that need to participate in transactions and subscriptions.
 
 ## Storing Binary Data Inline
 
-Store binary data using `Vec<u8>` (Rust), `List<byte>` (C#), `std::vector<uint8_t>` (C++), or `t.array(t.u8())` (TypeScript). This approach keeps data within the database, ensuring it participates in transactions and real-time updates.
+Store binary data using `List<byte>` (C#), `std::vector<uint8_t>` (C++), or `t.array(t.u8())` (TypeScript). This approach keeps data within the database, ensuring it participates in transactions and real-time updates.
 
 <Tabs groupId="server-language" queryString>
 <TabItem value="typescript" label="TypeScript">
@@ -33,7 +39,7 @@ const userAvatar = table(
 const spacetimedb = schema({ userAvatar });
 export default spacetimedb;
 
-export const upload_avatar = spacetimedb.reducer({
+export const uploadAvatar = spacetimedb.reducer({
   userId: t.u64(),
   mimeType: t.string(),
   data: t.array(t.u8()),
@@ -90,37 +96,7 @@ public static partial class Module
 </TabItem>
 <TabItem value="rust" label="Rust">
 
-```rust
-use spacetimedb::{ReducerContext, Timestamp, Table};
-
-#[spacetimedb::table(accessor = user_avatar, public)]
-pub struct UserAvatar {
-    #[primary_key]
-    user_id: u64,
-    mime_type: String,
-    data: Vec<u8>,  // Binary data stored inline
-    uploaded_at: Timestamp,
-}
-
-#[spacetimedb::reducer]
-pub fn upload_avatar(
-    ctx: &ReducerContext,
-    user_id: u64,
-    mime_type: String,
-    data: Vec<u8>,
-) {
-    // Delete existing avatar if present
-    ctx.db.user_avatar().user_id().delete(user_id);
-
-    // Insert new avatar
-    ctx.db.user_avatar().insert(UserAvatar {
-        user_id,
-        mime_type,
-        data,
-        uploaded_at: ctx.timestamp,
-    });
-}
-```
+Rust modules have built-in [File Storage](../00350-file-storage.md). Use it instead of this pattern.
 
 </TabItem>
 <TabItem value="cpp" label="C++">
@@ -204,7 +180,7 @@ const spacetimedb = schema({ document });
 export default spacetimedb;
 
 // Called after uploading file to external storage
-export const register_document = spacetimedb.reducer({
+export const registerDocument = spacetimedb.reducer({
   filename: t.string(),
   mimeType: t.string(),
   sizeBytes: t.u64(),
@@ -271,43 +247,7 @@ public static partial class Module
 </TabItem>
 <TabItem value="rust" label="Rust">
 
-```rust
-use spacetimedb::{Identity, ReducerContext, Timestamp, Table};
-
-#[spacetimedb::table(accessor = document, public)]
-pub struct Document {
-    #[primary_key]
-    #[auto_inc]
-    id: u64,
-    #[index(btree)]
-    owner_id: Identity,
-    filename: String,
-    mime_type: String,
-    size_bytes: u64,
-    storage_url: String,  // Reference to external storage
-    uploaded_at: Timestamp,
-}
-
-// Called after uploading file to external storage
-#[spacetimedb::reducer]
-pub fn register_document(
-    ctx: &ReducerContext,
-    filename: String,
-    mime_type: String,
-    size_bytes: u64,
-    storage_url: String,
-) {
-    ctx.db.document().insert(Document {
-        id: 0,  // auto-increment
-        owner_id: ctx.sender(),
-        filename,
-        mime_type,
-        size_bytes,
-        storage_url,
-        uploaded_at: ctx.timestamp,
-    });
-}
-```
+Rust modules have built-in [File Storage](../00350-file-storage.md). Use it instead of this pattern.
 
 </TabItem>
 <TabItem value="cpp" label="C++">
@@ -332,7 +272,7 @@ SPACETIMEDB_REDUCER(register_document, ReducerContext ctx,
     std::string filename, std::string mime_type, uint64_t size_bytes, std::string storage_url) {
     ctx.db[document].insert(Document{
         .id = 0,  // auto-increment
-        .owner_id = ctx.sender,
+        .owner_id = ctx.sender(),
         .filename = filename,
         .mime_type = mime_type,
         .size_bytes = size_bytes,
@@ -394,7 +334,7 @@ const spacetimedb = schema({ document });
 export default spacetimedb;
 
 // Upload file to S3 and register in database
-export const upload_to_s3 = spacetimedb.procedure(
+export const uploadToS3 = spacetimedb.procedure(
   {
     filename: t.string(),
     contentType: t.string(),
@@ -405,7 +345,7 @@ export const upload_to_s3 = spacetimedb.procedure(
   t.string(),  // Returns the S3 key
   (ctx, { filename, contentType, data, s3Bucket, s3Region }) => {
     // Generate a unique S3 key
-    const s3Key = `uploads/${Date.now()}-${filename}`;
+    const s3Key = `uploads/${ctx.timestamp.microsSinceUnixEpoch}-${filename}`;
     const url = `https://${s3Bucket}.s3.${s3Region}.amazonaws.com/${s3Key}`;
 
     // Upload to S3 (simplified - add AWS4 signature in production)
@@ -519,76 +459,7 @@ public static partial class Module
 </TabItem>
 <TabItem value="rust" label="Rust">
 
-```rust
-use spacetimedb::{Identity, ProcedureContext, Timestamp, Table};
-
-#[spacetimedb::table(accessor = document, public)]
-pub struct Document {
-    #[primary_key]
-    #[auto_inc]
-    id: u64,
-    owner_id: Identity,
-    filename: String,
-    s3_key: String,
-    uploaded_at: Timestamp,
-}
-
-// Upload file to S3 and register in database
-#[spacetimedb::procedure]
-pub fn upload_to_s3(
-    ctx: &mut ProcedureContext,
-    filename: String,
-    content_type: String,
-    data: Vec<u8>,
-    s3_bucket: String,
-    s3_region: String,
-) -> Result<String, String> {
-    // Generate a unique S3 key
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let s3_key = format!("uploads/{}-{}", timestamp, filename);
-    let url = format!(
-        "https://{}.s3.{}.amazonaws.com/{}",
-        s3_bucket, s3_region, s3_key
-    );
-
-    // Build the S3 PUT request (simplified - add AWS4 signature in production)
-    let request = spacetimedb::http::Request::builder()
-        .uri(&url)
-        .method("PUT")
-        .header("Content-Type", &content_type)
-        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        // Add Authorization header with AWS4 signature
-        .body(data)
-        .map_err(|e| format!("Failed to build request: {}", e))?;
-
-    // Upload to S3
-    let response = ctx.http.send(request)
-        .map_err(|e| format!("S3 upload failed: {:?}", e))?;
-
-    let (parts, _body) = response.into_parts();
-    if parts.status != 200 {
-        return Err(format!("S3 upload failed with status: {}", parts.status));
-    }
-
-    // Store metadata in database
-    let s3_key_clone = s3_key.clone();
-    let filename_clone = filename.clone();
-    ctx.with_tx(|tx_ctx| {
-        tx_ctx.db.document().insert(Document {
-            id: 0,
-            owner_id: tx_ctx.sender,
-            filename: filename_clone.clone(),
-            s3_key: s3_key_clone.clone(),
-            uploaded_at: tx_ctx.timestamp,
-        });
-    });
-
-    Ok(s3_key)
-}
-```
+Rust modules have built-in [File Storage](../00350-file-storage.md). Use it instead of this pattern.
 
 </TabItem>
 </Tabs>
@@ -606,11 +477,11 @@ For larger files, generate a pre-signed URL and let the client upload directly:
 
 ```typescript
 // Procedure returns a pre-signed URL for client-side upload
-export const get_upload_url = spacetimedb.procedure(
+export const getUploadUrl = spacetimedb.procedure(
   { filename: t.string(), contentType: t.string() },
   t.object('UploadInfo', { uploadUrl: t.string(), s3Key: t.string() }),
   (ctx, { filename, contentType }) => {
-    const s3Key = `uploads/${Date.now()}-${filename}`;
+    const s3Key = `uploads/${ctx.timestamp.microsSinceUnixEpoch}-${filename}`;
 
     // Generate pre-signed URL (requires AWS credentials and signing logic)
     const uploadUrl = generatePresignedUrl(s3Key, contentType);
@@ -620,7 +491,7 @@ export const get_upload_url = spacetimedb.procedure(
 );
 
 // Client uploads directly to S3 using the pre-signed URL, then calls:
-export const confirm_upload = spacetimedb.reducer({ filename: t.string(), s3Key: t.string() }, (ctx, { filename, s3Key }) => {
+export const confirmUpload = spacetimedb.reducer({ filename: t.string(), s3Key: t.string() }, (ctx, { filename, s3Key }) => {
   ctx.db.document.insert({
     id: 0n,
     ownerId: ctx.sender,
@@ -688,44 +559,7 @@ public static partial class Module
 </TabItem>
 <TabItem value="rust" label="Rust">
 
-```rust
-#[derive(SpacetimeType)]
-pub struct UploadInfo {
-    upload_url: String,
-    s3_key: String,
-}
-
-// Procedure returns a pre-signed URL for client-side upload
-#[spacetimedb::procedure]
-pub fn get_upload_url(
-    _ctx: &mut ProcedureContext,
-    filename: String,
-    _content_type: String,
-) -> Result<UploadInfo, String> {
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let s3_key = format!("uploads/{}-{}", timestamp, filename);
-
-    // Generate pre-signed URL (requires AWS credentials and signing logic)
-    let upload_url = generate_presigned_url(&s3_key)?;
-
-    Ok(UploadInfo { upload_url, s3_key })
-}
-
-// Client uploads directly to S3 using the pre-signed URL, then calls:
-#[spacetimedb::reducer]
-pub fn confirm_upload(ctx: &ReducerContext, filename: String, s3_key: String) {
-    ctx.db.document().insert(Document {
-        id: 0,
-        owner_id: ctx.sender,
-        filename,
-        s3_key,
-        uploaded_at: ctx.timestamp,
-    });
-}
-```
+Rust modules have built-in [File Storage](../00350-file-storage.md). Use it instead of this pattern.
 
 </TabItem>
 </Tabs>
@@ -765,7 +599,7 @@ const image = table(
 ```csharp
 using SpacetimeDB;
 
-public partial class Module
+public static partial class Module
 {
     [SpacetimeDB.Table(Accessor = "Image", Public = true)]
     public partial struct Image
@@ -787,23 +621,7 @@ public partial class Module
 </TabItem>
 <TabItem value="rust" label="Rust">
 
-```rust
-use spacetimedb::{Identity, Timestamp};
-
-#[spacetimedb::table(accessor = image, public)]
-pub struct Image {
-    #[primary_key]
-    #[auto_inc]
-    id: u64,
-    #[index(btree)]
-    owner_id: Identity,
-    thumbnail: Vec<u8>,      // Small preview stored inline
-    original_url: String,    // Large original in external storage
-    width: u32,
-    height: u32,
-    uploaded_at: Timestamp,
-}
-```
+Rust modules have built-in [File Storage](../00350-file-storage.md). Use it instead of this pattern.
 
 </TabItem>
 <TabItem value="cpp" label="C++">

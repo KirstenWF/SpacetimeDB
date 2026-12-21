@@ -8,7 +8,7 @@ import {
   t as __t,
   type AlgebraicTypeType as __AlgebraicTypeType,
   type Infer as __Infer,
-} from '../../lib/type_builders';
+} from '../../lib/type_builders.ts';
 
 // The tagged union or sum type for the algebraic type `AlgebraicType`.
 export const AlgebraicType: __TypeBuilder<
@@ -60,6 +60,9 @@ export const ExplicitNameEntry = __t.enum('ExplicitNameEntry', {
     return NameMapping;
   },
   get Index() {
+    return NameMapping;
+  },
+  get Namespace() {
     return NameMapping;
   },
 });
@@ -155,6 +158,8 @@ export const Lifecycle = __t.enum('Lifecycle', {
   Init: __t.unit(),
   OnConnect: __t.unit(),
   OnDisconnect: __t.unit(),
+  AllowFileUpload: __t.unit(),
+  AllowFileDelete: __t.unit(),
 });
 export type Lifecycle = __Infer<typeof Lifecycle>;
 
@@ -248,6 +253,28 @@ export const RawConstraintDefV9 = __t.object('RawConstraintDefV9', {
 });
 export type RawConstraintDefV9 = __Infer<typeof RawConstraintDefV9>;
 
+// The tagged union or sum type for the algebraic type `RawEnvVarTypeV10`.
+export const RawEnvVarTypeV10 = __t.enum('RawEnvVarTypeV10', {
+  String: __t.unit(),
+  StringLiteral: __t.string(),
+  Union: __t.array(__t.string()),
+});
+export type RawEnvVarTypeV10 = __Infer<typeof RawEnvVarTypeV10>;
+
+export const RawEnvironmentDeclarationV10 = __t.object(
+  'RawEnvironmentDeclarationV10',
+  {
+    name: __t.string(),
+    get ty() {
+      return RawEnvVarTypeV10;
+    },
+    optional: __t.bool(),
+  }
+);
+export type RawEnvironmentDeclarationV10 = __Infer<
+  typeof RawEnvironmentDeclarationV10
+>;
+
 export const RawHttpHandlerDefV10 = __t.object('RawHttpHandlerDefV10', {
   sourceName: __t.string(),
 });
@@ -310,6 +337,15 @@ export const RawLifeCycleReducerDefV10 = __t.object(
 export type RawLifeCycleReducerDefV10 = __Infer<
   typeof RawLifeCycleReducerDefV10
 >;
+
+export const RawMigrationDefV10 = __t.object('RawMigrationDefV10', {
+  schemaHash: __t.u256(),
+  name: __t.string(),
+  get dropped(): any {
+    return RawModuleDefV10;
+  },
+});
+export type RawMigrationDefV10 = __Infer<typeof RawMigrationDefV10>;
 
 // The tagged union or sum type for the algebraic type `RawMiscModuleExportV9`.
 export const RawMiscModuleExportV9 = __t.enum('RawMiscModuleExportV9', {
@@ -390,6 +426,21 @@ export const RawModuleDefV10Section = __t.enum('RawModuleDefV10Section', {
   get ViewPrimaryKeys() {
     return __t.array(RawViewPrimaryKeyDefV10);
   },
+  get Submodules() {
+    return __t.array(RawSubmoduleV10);
+  },
+  get Environment() {
+    return __t.array(RawEnvironmentDeclarationV10);
+  },
+  get Outboxes() {
+    return __t.array(RawOutboxDefV10);
+  },
+  get TableCachePolicies() {
+    return __t.array(RawTableCachePolicyV10);
+  },
+  get Migrations() {
+    return __t.array(RawMigrationDefV10);
+  },
 });
 export type RawModuleDefV10Section = __Infer<typeof RawModuleDefV10Section>;
 
@@ -430,6 +481,16 @@ export const RawModuleDefV9 = __t.object('RawModuleDefV9', {
   },
 });
 export type RawModuleDefV9 = __Infer<typeof RawModuleDefV9>;
+
+export const RawOutboxDefV10 = __t.object('RawOutboxDefV10', {
+  tableName: __t.string(),
+  remoteReducer: __t.string(),
+  targetColumn: __t.u16(),
+  argColumns: __t.array(__t.u16()),
+  onResultReducer: __t.option(__t.string()),
+  signatureHash: __t.u256(),
+});
+export type RawOutboxDefV10 = __Infer<typeof RawOutboxDefV10>;
 
 export const RawProcedureDefV10 = __t.object('RawProcedureDefV10', {
   sourceName: __t.string(),
@@ -546,6 +607,22 @@ export const RawSequenceDefV9 = __t.object('RawSequenceDefV9', {
   increment: __t.i128(),
 });
 export type RawSequenceDefV9 = __Infer<typeof RawSequenceDefV9>;
+
+export const RawSubmoduleV10 = __t.object('RawSubmoduleV10', {
+  namespace: __t.string(),
+  get module(): any {
+    return RawModuleDefV10;
+  },
+});
+export type RawSubmoduleV10 = __Infer<typeof RawSubmoduleV10>;
+
+export const RawTableCachePolicyV10 = __t.object('RawTableCachePolicyV10', {
+  tableName: __t.string(),
+  get policy() {
+    return TableCachePolicy;
+  },
+});
+export type RawTableCachePolicyV10 = __Infer<typeof RawTableCachePolicyV10>;
 
 export const RawTableDefV10 = __t.object('RawTableDefV10', {
   sourceName: __t.string(),
@@ -709,6 +786,14 @@ export const TableAccess = __t.enum('TableAccess', {
   Private: __t.unit(),
 });
 export type TableAccess = __Infer<typeof TableAccess>;
+
+// The tagged union or sum type for the algebraic type `TableCachePolicy`.
+export const TableCachePolicy = __t.enum('TableCachePolicy', {
+  RequiredInMemory: __t.unit(),
+  RequiredOnDisk: __t.unit(),
+  NoRequirement: __t.unit(),
+});
+export type TableCachePolicy = __Infer<typeof TableCachePolicy>;
 
 export const TableDesc = __t.object('TableDesc', {
   get schema() {

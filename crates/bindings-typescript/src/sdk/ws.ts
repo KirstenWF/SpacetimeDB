@@ -1,4 +1,4 @@
-import { stdbLogger } from './logger';
+import { stdbLogger } from './logger.ts';
 
 async function resolveWS(): Promise<typeof WebSocket> {
   // Browser or Node >= 22 (or any env that exposes global WebSocket)
@@ -26,15 +26,45 @@ async function resolveWS(): Promise<typeof WebSocket> {
   }
 }
 
+export type WebSocketMessage = { data: Uint8Array; receivedAt?: number };
+
 export interface WebSocketAdapter {
   readonly protocol: string;
+  /**
+   * The underlying socket's `readyState`, using the standard `WebSocket`
+   * constants: `CONNECTING` (0), `OPEN` (1), `CLOSING` (2), `CLOSED` (3). Used
+   * to detect sockets that died silently, for example after the tab was frozen
+   * or the machine slept, without a clean `onclose` having fired.
+   *
+   * Optional so existing custom adapters stay valid without changes. When an
+   * adapter does not expose it, the resume handler cannot detect a
+   * silently-closed socket for that adapter and leaves it to the normal
+   * `onclose` path.
+   */
+  readonly readyState?: number;
   send(msg: Uint8Array<ArrayBuffer>): void;
   close(): void;
 
   set onclose(handler: (ev: CloseEvent) => void);
   set onopen(handler: () => void);
-  set onmessage(handler: (msg: { data: Uint8Array }) => void);
+  /**
+   * `receivedAt` is the `performance.now()` reading (in milliseconds) taken
+   * when the frame arrived on the socket, before any decompression or
+   * queueing. It is optional so existing custom adapters stay valid; when it
+   * is absent, the connection takes its own reading on delivery.
+   */
+  set onmessage(handler: (msg: WebSocketMessage) => void);
   set onerror(handler: (msg: ErrorEvent) => void);
+}
+
+export class WebSocketTokenError extends Error {
+  constructor(
+    readonly status: number,
+    statusText: string
+  ) {
+    super(`Failed to verify token: ${status} ${statusText}`);
+    this.name = 'WebSocketTokenError';
+  }
 }
 
 export interface WebSocketArgs {
@@ -45,6 +75,10 @@ export interface WebSocketArgs {
   compression: 'gzip' | 'brotli' | 'none';
   lightMode: boolean;
   confirmedReads?: boolean;
+  /** Hex-encoded id for this socket. */
+  connectionId?: string;
+  /** Stable session id, sent only when automatic reconnection is enabled. */
+  sessionId?: string;
 }
 export type WebSocketFactory = (
   args: WebSocketArgs
@@ -62,17 +96,22 @@ export async function openWebSocket({
   compression,
   lightMode,
   confirmedReads,
+  connectionId,
+  sessionId,
 }: WebSocketArgs): Promise<WebSocket> {
   const headers = new Headers();
 
   const WS = await resolveWS();
+
+  const base = new URL(url.toString());
+  if (!base.pathname.endsWith('/')) base.pathname += '/';
 
   // We swap our original token to a shorter-lived token
   // to avoid sending the original via query params.
   let temporaryAuthToken: string | undefined;
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
-    const tokenUrl = new URL('v1/identity/websocket-token', url);
+    const tokenUrl = new URL('v1/identity/websocket-token', base);
     tokenUrl.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
 
     const response = await fetch(tokenUrl, { method: 'POST', headers });
@@ -80,11 +119,11 @@ export async function openWebSocket({
       const { token } = await response.json();
       temporaryAuthToken = token;
     } else {
-      throw new Error(`Failed to verify token: ${response.statusText}`);
+      throw new WebSocketTokenError(response.status, response.statusText);
     }
   }
 
-  const databaseUrl = new URL(`v1/database/${nameOrAddress}/subscribe`, url);
+  const databaseUrl = new URL(`v1/database/${nameOrAddress}/subscribe`, base);
   if (temporaryAuthToken) {
     databaseUrl.searchParams.set('token', temporaryAuthToken);
   }
@@ -97,6 +136,14 @@ export async function openWebSocket({
   }
   if (confirmedReads !== undefined) {
     databaseUrl.searchParams.set('confirmed', confirmedReads.toString());
+  }
+  // Note that `url`'s own query parameters are not carried over by the `URL`
+  // constructor above, so these must be set here.
+  if (connectionId) {
+    databaseUrl.searchParams.set('connection_id', connectionId);
+  }
+  if (sessionId) {
+    databaseUrl.searchParams.set('session_id', sessionId);
   }
 
   const ws = new WS(databaseUrl.toString(), wsProtocol);

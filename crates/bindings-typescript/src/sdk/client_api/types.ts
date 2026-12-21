@@ -8,7 +8,7 @@ import {
   t as __t,
   type AlgebraicTypeType as __AlgebraicTypeType,
   type Infer as __Infer,
-} from '../../lib/type_builders';
+} from '../../lib/type_builders.ts';
 
 export const BsatnRowList = __t.object('BsatnRowList', {
   get sizeHint() {
@@ -51,6 +51,12 @@ export const ClientMessage = __t.enum('ClientMessage', {
   get CallProcedure() {
     return CallProcedure;
   },
+  get SubscribeBatch() {
+    return SubscribeBatch;
+  },
+  get Ping() {
+    return Ping;
+  },
 });
 export type ClientMessage = __Infer<typeof ClientMessage>;
 
@@ -91,6 +97,20 @@ export const PersistentTableRows = __t.object('PersistentTableRows', {
   },
 });
 export type PersistentTableRows = __Infer<typeof PersistentTableRows>;
+
+export const Ping = __t.object('Ping', {
+  requestId: __t.u32(),
+  clientSendTime: __t.u64(),
+});
+export type Ping = __Infer<typeof Ping>;
+
+export const Pong = __t.object('Pong', {
+  requestId: __t.u32(),
+  clientSendTime: __t.u64(),
+  serverReceiveTime: __t.timestamp(),
+  serverHoldDuration: __t.timeDuration(),
+});
+export type Pong = __Infer<typeof Pong>;
 
 export const ProcedureResult = __t.object('ProcedureResult', {
   get status() {
@@ -192,6 +212,12 @@ export const ServerMessage = __t.enum('ServerMessage', {
   get ProcedureResult() {
     return ProcedureResult;
   },
+  get SubscribeBatchApplied() {
+    return SubscribeBatchApplied;
+  },
+  get Pong() {
+    return Pong;
+  },
 });
 export type ServerMessage = __Infer<typeof ServerMessage>;
 
@@ -222,6 +248,49 @@ export const SubscribeApplied = __t.object('SubscribeApplied', {
   },
 });
 export type SubscribeApplied = __Infer<typeof SubscribeApplied>;
+
+export const SubscribeBatch = __t.object('SubscribeBatch', {
+  requestId: __t.u32(),
+  get sets() {
+    return __t.array(SubscribeSet);
+  },
+});
+export type SubscribeBatch = __Infer<typeof SubscribeBatch>;
+
+export const SubscribeBatchApplied = __t.object('SubscribeBatchApplied', {
+  requestId: __t.u32(),
+  get results() {
+    return __t.array(SubscribeSetResult);
+  },
+});
+export type SubscribeBatchApplied = __Infer<typeof SubscribeBatchApplied>;
+
+export const SubscribeSet = __t.object('SubscribeSet', {
+  get querySetId() {
+    return QuerySetId;
+  },
+  queryStrings: __t.array(__t.string()),
+});
+export type SubscribeSet = __Infer<typeof SubscribeSet>;
+
+// The tagged union or sum type for the algebraic type `SubscribeSetOutcome`.
+export const SubscribeSetOutcome = __t.enum('SubscribeSetOutcome', {
+  get Applied() {
+    return QueryRows;
+  },
+  Error: __t.string(),
+});
+export type SubscribeSetOutcome = __Infer<typeof SubscribeSetOutcome>;
+
+export const SubscribeSetResult = __t.object('SubscribeSetResult', {
+  get querySetId() {
+    return QuerySetId;
+  },
+  get outcome() {
+    return SubscribeSetOutcome;
+  },
+});
+export type SubscribeSetResult = __Infer<typeof SubscribeSetResult>;
 
 export const SubscriptionError = __t.object('SubscriptionError', {
   requestId: __t.option(__t.u32()),

@@ -67,12 +67,14 @@ pub enum ClientDisconnectCause {
     WebsocketSendError,
     /// The websocket receive stream ended without a more specific cause.
     WebsocketStreamEnded,
+    /// A newer connection for the same client session superseded this one.
+    ConnectionSuperseded,
     /// The accepted websocket actor ended without a more specific recorded cause.
     Unknown,
 }
 
 impl ClientDisconnectCause {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::ClientClose,
         Self::IdleTimeout,
         Self::IncomingQueueFull,
@@ -94,6 +96,7 @@ impl ClientDisconnectCause {
         Self::WebsocketReceiveHttpFormat,
         Self::WebsocketSendError,
         Self::WebsocketStreamEnded,
+        Self::ConnectionSuperseded,
         Self::Unknown,
     ];
 
@@ -120,6 +123,7 @@ impl ClientDisconnectCause {
             Self::WebsocketReceiveHttpFormat => "websocket_receive_http_format",
             Self::WebsocketSendError => "websocket_send_error",
             Self::WebsocketStreamEnded => "websocket_stream_ended",
+            Self::ConnectionSuperseded => "connection_superseded",
             Self::Unknown => "unknown",
         }
     }
@@ -184,6 +188,49 @@ pub fn record_client_rejection(database_identity: Identity, cause: ClientRejectC
         .inc();
 }
 
+pub fn record_module_host_init_attempt(database_identity: Identity) {
+    WORKER_METRICS
+        .module_host_init_attempts
+        .with_label_values(&database_identity)
+        .inc();
+}
+
+/// Causes of module host initialization failure.
+///
+/// These values are metric labels, so changes may require changes to dashboards and alerting rules.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ModuleHostInitFailureCause {
+    /// The module's init reducer ran out of energy.
+    OutOfEnergy,
+    /// Any failure not covered by a more specific cause.
+    Other,
+}
+
+impl ModuleHostInitFailureCause {
+    pub const ALL: [Self; 2] = [Self::OutOfEnergy, Self::Other];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfEnergy => "out_of_energy",
+            Self::Other => "other",
+        }
+    }
+}
+
+pub fn record_module_host_init_failure(database_identity: Identity, cause: ModuleHostInitFailureCause) {
+    WORKER_METRICS
+        .module_host_init_failures
+        .with_label_values(&database_identity, cause.as_str())
+        .inc();
+}
+
+pub fn record_module_host_unexpected_exit(database_identity: Identity) {
+    WORKER_METRICS
+        .module_host_unexpected_exits
+        .with_label_values(&database_identity)
+        .inc();
+}
+
 /// Records at most one disconnect cause for a single accepted websocket client.
 #[derive(Clone, Debug)]
 pub struct ClientDisconnectRecorder {
@@ -239,6 +286,11 @@ metrics_group!(
         #[help = "The cumulative number of ws client connections disconnected after becoming idle"]
         #[labels(database_identity: Identity)]
         pub ws_clients_idle_timed_out: IntCounterVec,
+
+        #[name = spacetime_worker_ws_clients_session_busy_total]
+        #[help = "The cumulative number of ws connections refused because their session was still held by a connection being torn down"]
+        #[labels(database_identity: Identity)]
+        pub ws_clients_session_busy: IntCounterVec,
 
         // Compatibility counters above continue to be emitted for existing dashboards.
         // Accepted-client disconnection `cause` label values are:
@@ -324,6 +376,11 @@ metrics_group!(
         #[help = "Total number of buffers dropped by the `BsatnRowListBuilderPool`"]
         #[labels(node_id: str)]
         pub bsatn_rlb_pool_dropped: IntGaugeVec,
+
+        #[name = bsatn_rlb_pool_oversized_dropped]
+        #[help = "Total number of buffers dropped by the `BsatnRowListBuilderPool` for being above its 64 KiB buffer cap"]
+        #[labels(node_id: str)]
+        pub bsatn_rlb_pool_oversized_dropped: IntGaugeVec,
 
         #[name = bsatn_rlb_pool_new_allocated]
         #[help = "Total number of fresh buffers allocated by the `BsatnRowListBuilderPool`"]
@@ -497,6 +554,21 @@ metrics_group!(
         #[labels(database_identity: Identity, module_type: HostType)]
         pub module_instances: IntGaugeVec,
 
+        #[name = spacetime_module_host_init_attempts_total]
+        #[help = "The cumulative number of module host initialization attempts"]
+        #[labels(database_identity: Identity)]
+        pub module_host_init_attempts: IntCounterVec,
+
+        #[name = spacetime_module_host_init_failures_total]
+        #[help = "The cumulative number of failed module host initialization attempts"]
+        #[labels(database_identity: Identity, cause: str)]
+        pub module_host_init_failures: IntCounterVec,
+
+        #[name = spacetime_module_host_unexpected_exits_total]
+        #[help = "The cumulative number of unexpected module host exits"]
+        #[labels(database_identity: Identity)]
+        pub module_host_unexpected_exits: IntCounterVec,
+
         #[name = spacetime_reducer_wait_time_sec]
         #[help = "The amount of time (in seconds) a reducer spends in the queue waiting to run"]
         #[labels(db: Identity, reducer: str)]
@@ -509,6 +581,62 @@ metrics_group!(
         // But we expect many wait times to be on the order of microseconds.
         #[buckets(100e-6, 500e-6, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10)]
         pub reducer_wait_time: HistogramVec,
+
+        #[name = spacetime_scheduled_function_delay_seconds]
+        #[help = "The amount of time (in seconds) between when a scheduled function was due and when the scheduler began invoking it"]
+        #[labels(db: Identity, function: str)]
+        #[buckets(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300)]
+        pub scheduled_function_delay: HistogramVec,
+
+        #[name = spacetime_scheduler_active_scheduled_functions]
+        #[help = "The number of scheduled functions dispatched by the scheduler and not yet completed"]
+        #[labels(db: Identity)]
+        pub scheduler_active_scheduled_functions: IntGaugeVec,
+
+        #[name = spacetime_idc_in_flight_messages]
+        #[help = "Messages admitted by IDC actors that have not finished delivery, callback, and cleanup"]
+        #[labels(database_identity: Identity)]
+        pub idc_in_flight_messages: IntGaugeVec,
+
+        #[name = spacetime_idc_in_flight_bytes]
+        #[help = "Estimated retained IDC message bytes: outbox heap, encoded arguments, and completed response bodies; excludes transient HTTP and callback buffers"]
+        #[labels(database_identity: Identity)]
+        pub idc_in_flight_bytes: IntGaugeVec,
+
+        #[name = spacetime_idc_notification_queue_depth]
+        #[help = "Insert notifications waiting in IDC actor channels"]
+        #[labels(database_identity: Identity)]
+        pub idc_notification_queue_depth: IntGaugeVec,
+
+        #[name = spacetime_idc_delivery_attempts_total]
+        #[help = "IDC delivery attempts, including retries"]
+        #[labels(database_identity: Identity, table_name: str)]
+        pub idc_delivery_attempts: IntCounterVec,
+
+        #[name = spacetime_idc_delivery_failures_total]
+        #[help = "IDC attempts that failed to obtain and store a receiver result; excludes terminal reducer errors"]
+        #[labels(database_identity: Identity, table_name: str)]
+        pub idc_delivery_failures: IntCounterVec,
+
+        #[name = spacetime_idc_delivery_duration_seconds]
+        #[help = "Time spent obtaining and storing an IDC receiver result, in seconds"]
+        #[labels(database_identity: Identity, table_name: str)]
+        pub idc_delivery_duration_seconds: HistogramVec,
+
+        #[name = spacetime_idc_retries_total]
+        #[help = "IDC retries scheduled after an unsuccessful delivery, callback, or cleanup attempt"]
+        #[labels(database_identity: Identity, table_name: str)]
+        pub idc_retries: IntCounterVec,
+
+        #[name = spacetime_idc_callback_failures_total]
+        #[help = "IDC callbacks that failed preparation or execution"]
+        #[labels(database_identity: Identity, table_name: str)]
+        pub idc_callback_failures: IntCounterVec,
+
+        #[name = spacetime_idc_actor_errors_total]
+        #[help = "IDC actors that failed startup or exited with an error"]
+        #[labels(database_identity: Identity)]
+        pub idc_actor_errors: IntCounterVec,
 
         #[name = spacetime_worker_wasm_instance_errors_total]
         #[help = "The number of fatal WASM instance errors, such as reducer panics."]
@@ -688,7 +816,7 @@ pub fn spawn_page_pool_stats(node_id: String, page_pool: PagePool) {
                 dropped_pages.set(page_pool.dropped_count() as i64);
                 new_pages.set(page_pool.new_allocated_count() as i64);
                 reused_pages.set(page_pool.reused_count() as i64);
-                returned_pages.set(page_pool.reused_count() as i64);
+                returned_pages.set(page_pool.returned_count() as i64);
 
                 sleep(Duration::from_secs(10)).await;
             }
@@ -702,6 +830,9 @@ pub fn spawn_bsatn_rlb_pool_stats(node_id: String, pool: BsatnRowListBuilderPool
         spawn(async move {
             let resident_bytes = WORKER_METRICS.bsatn_rlb_pool_resident_bytes.with_label_values(&node_id);
             let dropped_pages = WORKER_METRICS.bsatn_rlb_pool_dropped.with_label_values(&node_id);
+            let oversized_dropped = WORKER_METRICS
+                .bsatn_rlb_pool_oversized_dropped
+                .with_label_values(&node_id);
             let new_pages = WORKER_METRICS.bsatn_rlb_pool_new_allocated.with_label_values(&node_id);
             let reused_pages = WORKER_METRICS.bsatn_rlb_pool_reused.with_label_values(&node_id);
             let returned_pages = WORKER_METRICS.bsatn_rlb_pool_returned.with_label_values(&node_id);
@@ -709,9 +840,10 @@ pub fn spawn_bsatn_rlb_pool_stats(node_id: String, pool: BsatnRowListBuilderPool
             loop {
                 resident_bytes.set(pool.heap_usage() as i64);
                 dropped_pages.set(pool.dropped_count() as i64);
+                oversized_dropped.set(pool.oversized_dropped_count() as i64);
                 new_pages.set(pool.new_allocated_count() as i64);
                 reused_pages.set(pool.reused_count() as i64);
-                returned_pages.set(pool.reused_count() as i64);
+                returned_pages.set(pool.returned_count() as i64);
 
                 sleep(Duration::from_secs(10)).await;
             }
@@ -723,7 +855,7 @@ pub fn spawn_bsatn_rlb_pool_stats(node_id: String, pool: BsatnRowListBuilderPool
 // but it is simpler to just skip all the tokio metrics if they aren't set.
 #[cfg(not(all(target_has_atomic = "64", tokio_unstable)))]
 pub fn spawn_tokio_stats(node_id: String, _: String, _: tokio::runtime::Handle) {
-    log::warn!("Skipping tokio metrics for {node_id}, as they are not enabled in this build.");
+    log::info!("Skipping tokio metrics for {node_id}, as they are not enabled in this build.");
 }
 
 #[cfg(all(target_has_atomic = "64", tokio_unstable))]
@@ -865,6 +997,22 @@ mod tests {
     fn client_disconnect_cause_labels_are_unique() {
         let mut labels = HashSet::new();
         for cause in ClientDisconnectCause::ALL {
+            assert!(labels.insert(cause.as_str()), "duplicate label for {cause:?}");
+        }
+    }
+
+    #[test]
+    fn client_reject_cause_labels_are_unique() {
+        let mut labels = HashSet::new();
+        for cause in ClientRejectCause::ALL {
+            assert!(labels.insert(cause.as_str()), "duplicate label for {cause:?}");
+        }
+    }
+
+    #[test]
+    fn module_host_init_failure_cause_labels_are_unique() {
+        let mut labels = HashSet::new();
+        for cause in ModuleHostInitFailureCause::ALL {
             assert!(labels.insert(cause.as_str()), "duplicate label for {cause:?}");
         }
     }

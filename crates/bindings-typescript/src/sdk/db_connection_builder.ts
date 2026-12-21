@@ -1,14 +1,22 @@
-import { DbConnectionImpl, type ConnectionEvent } from './db_connection_impl';
-import { EventEmitter } from './event_emitter';
+import {
+  DbConnectionImpl,
+  resolveReconnectPolicy,
+  type AutomaticReconnectOptions,
+  type ConnectionEvent,
+  type ReconnectPolicy,
+  type TokenProvider,
+} from './db_connection_impl.ts';
+import { EventEmitter } from './event_emitter.ts';
+import { DEFAULT_PING_TIMEOUT_MS } from './network_stats.ts';
 import type {
   DbConnectionConfig,
   ErrorContextInterface,
   Identity,
   RemoteModuleOf,
-} from '../';
-import { ensureMinimumVersionOrThrow } from './version';
-import { WebsocketDecompressAdapter } from './websocket_decompress_adapter';
-import type { WebSocketFactory } from './ws';
+} from '../index.ts';
+import { ensureMinimumVersionOrThrow } from './version.ts';
+import { WebsocketDecompressAdapter } from './websocket_decompress_adapter.ts';
+import type { WebSocketFactory } from './ws.ts';
 
 /**
  * The database client connection to a SpacetimeDB server.
@@ -27,6 +35,11 @@ export class DbConnectionBuilder<DbConnection extends DbConnectionImpl<any>> {
   #compression: 'gzip' | 'brotli' | 'none' = 'gzip';
   #lightMode: boolean = false;
   #confirmedReads?: boolean;
+  #automaticReconnect: boolean = false;
+  #reconnectPolicy?: ReconnectPolicy;
+  #tokenProvider?: TokenProvider;
+  #pingIntervalMs: number = 1000;
+  #pingTimeoutMs: number = DEFAULT_PING_TIMEOUT_MS;
   #createWSFn: WebSocketFactory;
 
   /**
@@ -146,7 +159,83 @@ export class DbConnectionBuilder<DbConnection extends DbConnectionImpl<any>> {
   }
 
   /**
-   * Register a callback to be invoked upon authentication with the database.
+   * Reconnect after an established connection drops, preserving handles and callbacks.
+   * Retries use exponential backoff from `minDelayMs` (default 1 s) up to
+   * `maxDelayMs` (default 30 s) until disconnect() or a terminal failure.
+   * Values below the 500 ms and 1 s floors are raised with a warning, so
+   * that retrying clients cannot overwhelm the database.
+   * Initial connection failures are not retried. Lifecycle callbacks report
+   * the next attempt and delay, or undefined when no retry is scheduled.
+   */
+  withAutomaticReconnect(options?: AutomaticReconnectOptions): this {
+    this.#automaticReconnect = true;
+    if (options) {
+      this.#reconnectPolicy = resolveReconnectPolicy(options);
+    }
+    return this;
+  }
+
+  /**
+   * Refresh the retained token before reconnecting when it is near expiry or
+   * rejected. The provider must return a token for the same identity.
+   */
+  withTokenProvider(provider: TokenProvider): this {
+    this.#tokenProvider = provider;
+    return this;
+  }
+
+  /**
+   * Sets how often the connection pings the server to measure network
+   * statistics, exposed as `DbConnection.networkStats`.
+   *
+   * The first Ping is sent as soon as the connection is established, then one
+   * every interval. Defaults to 1000 milliseconds. `0` disables pinging, in
+   * which case `networkStats` stays `undefined`, and so does the dead
+   * connection detection described in {@link DbConnectionBuilder.withPingTimeout}.
+   *
+   * @param intervalMs The ping interval in milliseconds, or `0` to disable.
+   * @throws {RangeError} If `intervalMs` is negative or not an integer.
+   */
+  withPingInterval(intervalMs: number): this {
+    if (!Number.isInteger(intervalMs) || intervalMs < 0) {
+      throw new RangeError(
+        `Ping interval must be a non-negative integer number of milliseconds, got ${intervalMs}`
+      );
+    }
+    this.#pingIntervalMs = intervalMs;
+    return this;
+  }
+
+  /**
+   * Sets how long the periodic Pings may go unanswered before the connection
+   * is treated as lost.
+   *
+   * A network that fails silently leaves the websocket open, with nothing
+   * arriving. Once the oldest unanswered Ping is older than this timeout (or
+   * than a few round-trip timeouts, on a slow link), and at least one Ping
+   * has been sent since it, the connection closes with an error: it
+   * reconnects if {@link DbConnectionBuilder.withAutomaticReconnect} is set,
+   * and disconnects otherwise. The check runs once per Ping interval, so
+   * detection takes up to one interval longer than the timeout.
+   *
+   * Defaults to 10000 milliseconds.
+   *
+   * @param timeoutMs The timeout in milliseconds.
+   * @throws {RangeError} If `timeoutMs` is not a positive integer.
+   */
+  withPingTimeout(timeoutMs: number): this {
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError(
+        `Ping timeout must be a positive integer number of milliseconds, got ${timeoutMs}`
+      );
+    }
+    this.#pingTimeoutMs = timeoutMs;
+    return this;
+  }
+
+  /**
+   * Register a callback for the first successful connection to the database.
+   * Automatic reconnects invoke {@link DbConnectionBuilder.onAutomaticReconnect} instead.
    *
    * @param identity A unique identifier for a client connected to a database.
    * @param token The credentials to use to authenticate with SpacetimeDB.
@@ -181,6 +270,23 @@ export class DbConnectionBuilder<DbConnection extends DbConnectionImpl<any>> {
   }
 
   /**
+   * Register a callback for each successful automatic reconnect after the
+   * initial connection. Receives the current identity and authentication token.
+   * Runs before subscription replay; use subscription `onApplied` callbacks
+   * to observe refreshed data.
+   */
+  onAutomaticReconnect(
+    callback: (
+      connection: DbConnection,
+      identity: Identity,
+      token: string
+    ) => void
+  ): this {
+    this.#emitter.on('automaticReconnect', callback);
+    return this;
+  }
+
+  /**
    * Register a callback to be invoked upon an error.
    *
    * @example
@@ -190,11 +296,19 @@ export class DbConnectionBuilder<DbConnection extends DbConnectionImpl<any>> {
    *   console.log("Error connecting to SpacetimeDB:", error);
    * });
    * ```
+   *
+   * With {@link DbConnectionBuilder.withAutomaticReconnect} enabled, this
+   * callback also reports each failed reconnect attempt:
+   * `nextReconnectAttempt` is the number of the upcoming attempt and
+   * `nextReconnectDelayMs` the wait before it. Both are `undefined` when the
+   * SDK will not retry, as for a failed initial connection.
    */
   onConnectError(
     callback: (
       ctx: ErrorContextInterface<RemoteModuleOf<DbConnection>>,
-      error: Error
+      error: Error,
+      nextReconnectAttempt?: number,
+      nextReconnectDelayMs?: number
     ) => void
   ): this {
     this.#emitter.on('connectError', callback);
@@ -225,13 +339,22 @@ export class DbConnectionBuilder<DbConnection extends DbConnectionImpl<any>> {
    * This is a concession to ergonomics; there's no clean place to return a `CallbackId` from this method
    * or from `build`.
    *
+   * With {@link DbConnectionBuilder.withAutomaticReconnect} enabled, this
+   * callback also reports connections lost mid-session, and the SDK keeps
+   * reconnecting afterwards: `nextReconnectAttempt` is the number of the
+   * upcoming attempt and `nextReconnectDelayMs` the wait before it. Both are
+   * `undefined` when the SDK will not retry, which is always the case without
+   * automatic reconnection.
+   *
    * @param {function(error?: Error): void} callback - The callback to invoke upon disconnection.
    * @throws {Error} Throws an error if called multiple times on the same `DbConnectionBuilder`.
    */
   onDisconnect(
     callback: (
       ctx: ErrorContextInterface<RemoteModuleOf<DbConnection>>,
-      error?: Error | undefined
+      error?: Error | undefined,
+      nextReconnectAttempt?: number,
+      nextReconnectDelayMs?: number
     ) => void
   ): this {
     this.#emitter.on('disconnect', callback);
@@ -283,8 +406,13 @@ export class DbConnectionBuilder<DbConnection extends DbConnectionImpl<any>> {
       compression: this.#compression,
       lightMode: this.#lightMode,
       confirmedReads: this.#confirmedReads,
+      pingIntervalMs: this.#pingIntervalMs,
+      pingTimeoutMs: this.#pingTimeoutMs,
       createWSFn: this.#createWSFn,
       remoteModule: this.remoteModule,
+      automaticReconnect: this.#automaticReconnect,
+      reconnectPolicy: this.#reconnectPolicy,
+      tokenProvider: this.#tokenProvider,
     });
   }
 }

@@ -5,25 +5,24 @@ using SpacetimeDB.BSATN;
 public interface IView
 {
     RawViewDefV10 MakeViewDef(ITypeRegistrar registrar);
-
-    // This one is not static because we need to be able to store IView in a list.
-    byte[] Invoke(BinaryReader reader, IViewContext args);
 }
 
 public interface IAnonymousView
 {
     RawViewDefV10 MakeAnonymousViewDef(ITypeRegistrar registrar);
-
-    // This one is not static because we need to be able to store IAnonymousView in a list.
-    byte[] Invoke(BinaryReader reader, IAnonymousViewContext args);
 }
 
 public interface IViewContext
 {
     public static Identity GetIdentity()
     {
-        FFI.identity(out var identity);
-        return identity;
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        throw new NotSupportedException(
+            "Static view identity lookup is unavailable in managed module tests. Use the fixture's DatabaseIdentity or the context's Sender."
+        );
+#else
+        return IReducerContext.GetDatabaseIdentity();
+#endif
     }
 }
 

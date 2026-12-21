@@ -23,13 +23,29 @@ internal readonly struct TxOutcomeCore<TResult>(bool isSuccess, TResult? value, 
 internal sealed class TransactionalContextState<TTxContext>(
     Random random,
     Timestamp time,
-    Func<Timestamp, Internal.TxContext> createInitialTxContext,
     Func<Internal.TxContext, TTxContext> createTxContext
 )
     where TTxContext : class, IRefreshableTxContext
 {
     public Random Rng { get; } = random;
     public Timestamp Timestamp { get; private set; } = time;
+
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+    internal IDatabaseBackend? Backend { private get; init; }
+    internal Func<Timestamp>? Clock { private get; init; }
+    internal Action? AfterCommit { private get; init; }
+    internal Func<IDatabaseTransaction, Timestamp, Internal.TxContext>? CreateManagedTxContext
+    {
+        private get;
+        init;
+    }
+#else
+    // Only host (WASM) transactions enter a shared transaction context.
+    internal required Func<Timestamp, Internal.TxContext> CreateInitialTxContext
+    {
+        private get;
+        init;
+    }
 
     private Internal.TxContext? txContext;
     private TTxContext? cachedUserTxContext;
@@ -38,7 +54,7 @@ internal sealed class TransactionalContextState<TTxContext>(
     {
         var timestamp = new Timestamp(timestampMicros);
         Timestamp = timestamp;
-        txContext = txContext?.WithTimestamp(timestamp) ?? createInitialTxContext(timestamp);
+        txContext = txContext?.WithTimestamp(timestamp) ?? CreateInitialTxContext(timestamp);
         return txContext;
     }
 
@@ -53,7 +69,9 @@ internal sealed class TransactionalContextState<TTxContext>(
         cachedUserTxContext.Refresh(inner);
         return cachedUserTxContext;
     }
+#endif
 
+    // Callers validate the user's callback before it reaches this state.
     public TResult WithTx<TResult>(Func<TTxContext, TResult> body) =>
         TryWithTx(tx => Result<TResult, Exception>.Ok(body(tx))).UnwrapOrThrow();
 
@@ -62,11 +80,18 @@ internal sealed class TransactionalContextState<TTxContext>(
     )
         where TError : Exception
     {
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        TxOutcomeCore<TResult> outcome;
+#endif
         try
         {
-            var result = RunWithRetry(body);
+            var result = RunTransaction(body);
 
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+            outcome = result switch
+#else
             return result switch
+#endif
             {
                 Result<TResult, TError>.OkR(var value) => TxOutcomeCore<TResult>.Success(value),
                 Result<TResult, TError>.ErrR(var error) => TxOutcomeCore<TResult>.Failure(error),
@@ -77,75 +102,90 @@ internal sealed class TransactionalContextState<TTxContext>(
         {
             return TxOutcomeCore<TResult>.Failure(ex);
         }
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        // Run after RunTransaction has disposed its transaction, outside failure conversion.
+        if (outcome.IsSuccess)
+            AfterCommit?.Invoke();
+        return outcome;
+#endif
     }
 
-    private long StartMutTx()
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
+    private static long StartMutTx()
     {
         var status = FFI.procedure_start_mut_tx(out var micros);
         FFI.ErrnoHelpers.ThrowIfError(status);
         return micros;
     }
 
-    private void CommitMutTx()
+    private static void CommitMutTx()
     {
         var status = FFI.procedure_commit_mut_tx();
         FFI.ErrnoHelpers.ThrowIfError(status);
     }
 
-    private void AbortMutTx()
+    private static void AbortMutTx()
     {
         var status = FFI.procedure_abort_mut_tx();
         FFI.ErrnoHelpers.ThrowIfError(status);
     }
+#endif
 
-    private bool CommitMutTxWithRetry(Func<bool> retryBody)
-    {
-        try
-        {
-            CommitMutTx();
-            return true;
-        }
-        catch (TransactionNotAnonymousException)
-        {
-            return false;
-        }
-        catch (StdbException)
-        {
-            Log.Warn("Committing anonymous transaction failed; retrying once.");
-            if (retryBody())
-            {
-                CommitMutTx();
-                return true;
-            }
-            return false;
-        }
-    }
-
-    private Result<TResult, TError> RunWithRetry<TResult, TError>(
+    private Result<TResult, TError> RunTransaction<TResult, TError>(
         Func<TTxContext, Result<TResult, TError>> body
     )
         where TError : Exception
     {
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        var backend =
+            Backend
+            ?? throw new InvalidOperationException(
+                "Managed procedure transactions require a testing backend."
+            );
+        using var transaction = backend.BeginTransaction();
+        Timestamp = Clock!();
+        // Never refresh a cached context: escaped handles must retain their closed transaction.
+        var context = createTxContext(CreateManagedTxContext!(transaction, Timestamp));
+        var result = body(context);
+        if (result is Result<TResult, TError>.OkR(var value))
+        {
+            TransactionCallback.ValidateResult(value);
+            transaction.Commit();
+        }
+        return result;
+#else
         var result = RunOnce(body);
         if (result is Result<TResult, TError>.ErrR)
         {
             return result;
         }
 
-        bool Retry()
+        try
         {
-            result = RunOnce(body);
-            return result is Result<TResult, TError>.OkR;
+            CommitMutTx();
+            return result;
         }
-
-        if (!CommitMutTxWithRetry(Retry))
+        catch (TransactionNotAnonymousException)
         {
             return result;
         }
+        catch (StdbException)
+        {
+            Log.Warn("Committing anonymous transaction failed; retrying once.");
 
-        return result;
+            var retryResult = RunOnce(body);
+            if (retryResult is Result<TResult, TError>.ErrR)
+            {
+                return retryResult;
+            }
+
+            CommitMutTx();
+            return retryResult;
+        }
+#endif
     }
 
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
     private Result<TResult, TError> RunOnce<TResult, TError>(
         Func<TTxContext, Result<TResult, TError>> body
     )
@@ -184,6 +224,7 @@ internal sealed class TransactionalContextState<TTxContext>(
             }
         }
     }
+#endif
 }
 
 internal static class TxOutcomeCoreExtensions

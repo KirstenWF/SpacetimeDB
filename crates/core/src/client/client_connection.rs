@@ -13,7 +13,6 @@ use crate::error::DBError;
 use crate::host::module_host::{ClientConnectedError, ProcedureResultTarget};
 use crate::host::{FunctionArgs, ModuleHost, NoSuchModule, ReducerCallError};
 use crate::subscription::module_subscription_manager::BroadcastError;
-use crate::util::prometheus_handle::IntGaugeExt;
 use crate::worker_metrics::{
     record_client_rejection, ClientDisconnectCause, ClientDisconnectRecorder, ClientRejectCause, WORKER_METRICS,
 };
@@ -23,12 +22,14 @@ use derive_more::From;
 use futures::prelude::*;
 use log::warn;
 use prometheus::{Histogram, IntCounter, IntGauge};
+use scopeguard::ScopeGuard;
 use spacetimedb_auth::identity::{ConnectionAuthCtx, SpacetimeIdentityClaims};
 use spacetimedb_client_api_messages::websocket::{common as ws_common, v1 as ws_v1, v2 as ws_v2};
 use spacetimedb_durability::{DurableOffset, TxOffset};
 use spacetimedb_lib::identity::{AuthCtx, RequestId};
 use spacetimedb_lib::metrics::ExecutionMetrics;
 use spacetimedb_lib::Identity;
+use spacetimedb_metrics::utils::IntGaugeExt;
 use tokio::sync::mpsc::error::{SendError, TrySendError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
@@ -407,6 +408,20 @@ impl ClientConnectionSender {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// Stop this connection's websocket actor.
+    ///
+    /// Used when a newer connection arrives for this connection's session
+    /// (see [`super::ClientSessionIndex`]), and when a client exceeds its
+    /// outgoing queue capacity. The actor's teardown runs the module-side
+    /// disconnect.
+    pub fn kick(&self, cause: ClientDisconnectCause) {
+        if let Some(metrics) = &self.metrics {
+            metrics.disconnect_recorder.record(cause);
+        }
+        self.abort_handle.abort();
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
     /// Send a message to the client. For data-related messages, you should probably use
     /// `BroadcastQueue::send` to ensure that the client sees data messages in a consistent order.
     ///
@@ -450,16 +465,12 @@ impl ClientConnectionSender {
                 log::warn!(
                     "Client {:?} exceeded channel capacity of {}, kicking",
                     self.id,
-                    self.sendtx.capacity(),
+                    self.sendtx.max_capacity(),
                 );
                 if let Some(metrics) = &self.metrics {
                     metrics.outgoing_queue_disconnects.inc();
-                    metrics
-                        .disconnect_recorder
-                        .record(ClientDisconnectCause::OutgoingQueueFull);
                 }
-                self.abort_handle.abort();
-                self.cancelled.store(true, Ordering::Relaxed);
+                self.kick(ClientDisconnectCause::OutgoingQueueFull);
                 return Err(ClientSendError::Cancelled);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(ClientSendError::Disconnected),
@@ -707,6 +718,22 @@ pub struct MeteredUnboundedReceiver<T> {
 }
 
 impl<T> MeteredUnboundedReceiver<T> {
+    pub async fn recv_many(&mut self, buffer: &mut Vec<T>, limit: usize) -> usize {
+        let count = self.inner.recv_many(buffer, limit).await;
+        if let Some(gauge) = &self.gauge {
+            gauge.sub(count as i64);
+        }
+        count
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, mpsc::error::TryRecvError> {
+        self.inner.try_recv().inspect(|_| {
+            if let Some(gauge) = &self.gauge {
+                gauge.dec();
+            }
+        })
+    }
+
     pub fn new(inner: mpsc::UnboundedReceiver<T>) -> Self {
         Self { inner, gauge: None }
     }
@@ -756,6 +783,7 @@ impl<T> MeteredUnboundedReceiver<T> {
 impl<T> Drop for MeteredUnboundedReceiver<T> {
     fn drop(&mut self) {
         // Record the number of elements still in the channel on drop
+        self.inner.close();
         if let Some(gauge) = &self.gauge {
             gauge.sub(self.inner.len() as _);
         }
@@ -884,7 +912,7 @@ impl ClientConnection {
 
             let _gauge_guard = module_info.metrics.connected_clients.inc_scope();
             module_info.metrics.ws_clients_spawned.inc();
-            scopeguard::defer! {
+            let abort_guard = scopeguard::guard((), |_| {
                 let database_identity = module_info.database_identity;
                 module_info.metrics.ws_clients_aborted.inc();
                 // This is always called for to make sure `ws_clients_aborted` is incremented, but we only want to log a warning here
@@ -892,9 +920,10 @@ impl ClientConnection {
                 if actor_disconnect_recorder.record(ClientDisconnectCause::Unknown) {
                     log::warn!("websocket connection aborted for client identity `{client_identity}` and database identity `{database_identity}`");
                 }
-            };
+            });
 
-            fut.await
+            fut.await;
+            ScopeGuard::into_inner(abort_guard);
         })
         .abort_handle();
 
@@ -1174,6 +1203,16 @@ impl ClientConnection {
     ) -> Result<Option<ExecutionMetrics>, DBError> {
         self.module()
             .call_view_add_v2_subscription(self.sender(), self.auth.clone(), request, timer)
+            .await
+    }
+
+    pub async fn subscribe_batch(
+        &self,
+        request: ws_v2::SubscribeBatch,
+        timer: Instant,
+    ) -> Result<Option<ExecutionMetrics>, DBError> {
+        self.module()
+            .call_view_add_batch_subscription(self.sender(), self.auth.clone(), request, timer)
             .await
     }
     pub async fn subscribe_multi(

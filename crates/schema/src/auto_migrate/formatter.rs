@@ -2,21 +2,31 @@
 
 use std::io;
 
-use super::{AutoMigratePlan, ModuleDefLookup, TableDef};
+use super::{ManualMigrateData, MigratePlan};
+use crate::schema::TableCachePolicy;
 use crate::{
     auto_migrate::AutoMigrateStep,
-    def::{ConstraintData, FunctionKind, ModuleDef, ScheduleDef, ViewDef},
-    identifier::Identifier,
+    def::{
+        ConstraintData, ConstraintDef, FunctionKind, IndexDef, ModuleDef, ModuleItemKey, ScheduleDef, SequenceDef,
+        TableDef, ViewDef,
+    },
+    identifier::{Identifier, NamespacePath, NamespacedIdentifier},
 };
 use itertools::Itertools;
 use spacetimedb_lib::db::raw_def::v9::{RawRowLevelSecurityDefV9, TableAccess, TableType};
 use spacetimedb_primitives::ColId;
+use spacetimedb_sats::hash::Hash;
 use spacetimedb_sats::raw_identifier::RawIdentifier;
 use spacetimedb_sats::{AlgebraicType, AlgebraicValue, WithTypespace};
 use thiserror::Error;
 
-pub fn format_plan<F: MigrationFormatter>(f: &mut F, plan: &AutoMigratePlan) -> Result<(), FormattingErrors> {
+pub fn format_plan<F: MigrationFormatter>(f: &mut F, plan: &MigratePlan) -> Result<(), FormattingErrors> {
     f.format_header()?;
+
+    if let Some(manual) = &plan.manual {
+        let manual_info = extract_manual_migration_info(manual, plan)?;
+        f.format_manual_migration(&manual_info)?;
+    }
 
     for step in &plan.steps {
         format_step(f, step, plan)?;
@@ -25,10 +35,17 @@ pub fn format_plan<F: MigrationFormatter>(f: &mut F, plan: &AutoMigratePlan) -> 
     Ok(())
 }
 
+/// The joined, qualified form of a `(namespace, name)` key.
+///
+/// Built on demand: this is display output, so the allocation is incidental.
+fn joined<N: Clone + Into<Identifier>>((namespace, name): (&NamespacePath, &N)) -> NamespacedIdentifier {
+    namespace.join(name.clone().into())
+}
+
 fn format_step<F: MigrationFormatter>(
     f: &mut F,
     step: &AutoMigrateStep,
-    plan: &super::AutoMigratePlan,
+    plan: &super::MigratePlan,
 ) -> Result<(), FormattingErrors> {
     match step {
         AutoMigrateStep::AddView(view) => {
@@ -43,10 +60,7 @@ fn format_step<F: MigrationFormatter>(
         // So we must recompute it and send any updates to clients.
         // No need to include this step in the formatted plan.
         AutoMigrateStep::UpdateView(_) => Ok(()),
-        AutoMigrateStep::RemoveTable(t) => {
-            let table_def: &TableDef = plan.old.expect_lookup(*t);
-            f.format_remove_table(&table_def.name)
-        }
+        AutoMigrateStep::RemoveTable(t) => f.format_remove_table(&joined(*t)),
         AutoMigrateStep::AddTable(t) => {
             let table_info = extract_table_info(*t, plan)?;
             f.format_add_table(&table_info)
@@ -58,6 +72,17 @@ fn format_step<F: MigrationFormatter>(
         AutoMigrateStep::RemoveIndex(index) => {
             let index_info = extract_index_info(*index, plan.old)?;
             f.format_index(&index_info, Action::Removed)
+        }
+        AutoMigrateStep::ChangeIndexSourceName(index) => {
+            let index_info = extract_index_info(*index, plan.new)?;
+            f.format_index(&index_info, Action::Changed)
+        }
+        AutoMigrateStep::ChangeTableAccessorName(table) => {
+            let table_info = extract_table_info(*table, plan)?;
+            f.format_change_table_accessor_name(table_info.name.as_ref())
+        }
+        AutoMigrateStep::ChangeColumnAccessorName(table, col) => {
+            f.format_change_column_accessor_name(&joined(*table), col)
         }
         AutoMigrateStep::RemoveConstraint(constraint) => {
             let constraint_info = extract_constraint_info(*constraint, plan.old)?;
@@ -80,9 +105,19 @@ fn format_step<F: MigrationFormatter>(
             f.format_change_access(&access_info)
         }
         AutoMigrateStep::ChangePrimaryKey(table) => {
-            let old_table = plan.old.lookup_expect::<TableDef>(*table);
-            let new_table = plan.new.lookup_expect::<TableDef>(*table);
-            f.format_change_primary_key(table, old_table.primary_key, new_table.primary_key)
+            let name = joined(*table);
+            let not_found = || FormattingErrors::TableNotFound { table: (&*name).into() };
+            let (_, old_table) = plan.old.find_table(*table).ok_or_else(not_found)?;
+            let (_, new_table) = plan.new.find_table(*table).ok_or_else(not_found)?;
+            f.format_change_primary_key(&name, old_table.primary_key, new_table.primary_key)
+        }
+        AutoMigrateStep::ChangeOutbox(_) => Ok(()),
+        AutoMigrateStep::ChangeCachePolicy(table) => {
+            let name = joined(*table);
+            let not_found = || FormattingErrors::TableNotFound { table: (&*name).into() };
+            let (_, old_table) = plan.old.find_table(*table).ok_or_else(not_found)?;
+            let (_, new_table) = plan.new.find_table(*table).ok_or_else(not_found)?;
+            f.format_change_cache_policy(&name, old_table.cache_policy, new_table.cache_policy)
         }
         AutoMigrateStep::AddSchedule(schedule) => {
             let schedule_info = extract_schedule_info(*schedule, plan.new)?;
@@ -93,13 +128,13 @@ fn format_step<F: MigrationFormatter>(
             f.format_schedule(&schedule_info, Action::Removed)
         }
         AutoMigrateStep::AddRowLevelSecurity(rls) => {
-            if let Some(rls_info) = extract_rls_info(*rls, plan)? {
+            if let Some(rls_info) = extract_rls_info(rls, plan)? {
                 f.format_rls(&rls_info, Action::Created)?;
             }
             Ok(())
         }
         AutoMigrateStep::RemoveRowLevelSecurity(rls) => {
-            if let Some(rls_info) = extract_rls_info(*rls, plan)? {
+            if let Some(rls_info) = extract_rls_info(rls, plan)? {
                 f.format_rls(&rls_info, Action::Removed)?;
             }
             Ok(())
@@ -119,7 +154,7 @@ fn format_step<F: MigrationFormatter>(
 
         // TODO(format-event-table-reschema): I (pgoldman 2026-06-10) didn't have time to meaningfully format event table reschemas,
         // so for now we're just printing the table name.
-        AutoMigrateStep::ReschemaEventTable(table) => f.format_event_table_reschema(table),
+        AutoMigrateStep::ReschemaEventTable(table) => f.format_event_table_reschema(&joined(*table)),
     }?;
 
     Ok(())
@@ -161,15 +196,21 @@ pub enum Action {
 pub trait MigrationFormatter {
     fn format_header(&mut self) -> io::Result<()>;
     fn format_add_table(&mut self, table_info: &TableInfo) -> io::Result<()>;
-    fn format_remove_table(&mut self, table_name: &Identifier) -> io::Result<()>;
+    fn format_remove_table(&mut self, table_name: &NamespacedIdentifier) -> io::Result<()>;
     fn format_view(&mut self, view_info: &ViewInfo, action: Action) -> io::Result<()>;
     fn format_index(&mut self, index_info: &IndexInfo, action: Action) -> io::Result<()>;
     fn format_constraint(&mut self, constraint_info: &ConstraintInfo, action: Action) -> io::Result<()>;
     fn format_sequence(&mut self, sequence_info: &SequenceInfo, action: Action) -> io::Result<()>;
     fn format_change_access(&mut self, access_info: &AccessChangeInfo) -> io::Result<()>;
+    fn format_change_cache_policy(
+        &mut self,
+        table_name: &NamespacedIdentifier,
+        old: TableCachePolicy,
+        new: TableCachePolicy,
+    ) -> io::Result<()>;
     fn format_change_primary_key(
         &mut self,
-        table_name: &str,
+        table_name: &NamespacedIdentifier,
         old_pk: Option<ColId>,
         new_pk: Option<ColId>,
     ) -> io::Result<()>;
@@ -177,15 +218,22 @@ pub trait MigrationFormatter {
     fn format_rls(&mut self, rls_info: &RlsInfo, action: Action) -> io::Result<()>;
     fn format_change_columns(&mut self, column_changes: &ColumnChanges) -> io::Result<()>;
     fn format_add_columns(&mut self, new_columns: &NewColumns) -> io::Result<()>;
+    fn format_change_table_accessor_name(&mut self, table_name: &str) -> io::Result<()>;
+    fn format_change_column_accessor_name(
+        &mut self,
+        table_name: &NamespacedIdentifier,
+        col_name: &str,
+    ) -> io::Result<()>;
     fn format_disconnect_warning(&mut self) -> io::Result<()>;
     // TODO(format-event-table-reschema): I (pgoldman 2026-06-10) didn't have time to meaningfully format event table reschemas,
     // so for now we're just printing the table name.
-    fn format_event_table_reschema(&mut self, table_name: &Identifier) -> io::Result<()>;
+    fn format_event_table_reschema(&mut self, table_name: &NamespacedIdentifier) -> io::Result<()>;
+    fn format_manual_migration(&mut self, manual_info: &ManualMigrationInfo) -> io::Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableInfo {
-    pub name: RawIdentifier,
+    pub name: NamespacedIdentifier,
     pub is_system: bool,
     pub access: TableAccess,
     pub columns: Vec<ColumnInfo>,
@@ -197,7 +245,7 @@ pub struct TableInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewInfo {
-    pub name: RawIdentifier,
+    pub name: NamespacedIdentifier,
     pub params: Vec<ViewParamInfo>,
     pub columns: Vec<ViewColumnInfo>,
     pub is_anonymous: bool,
@@ -224,34 +272,40 @@ pub struct ColumnInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstraintInfo {
+    /// The constraint's own name. Table-relative (not namespaced) when reported as
+    /// part of a [`TableInfo`]; the full namespaced name otherwise.
     pub name: RawIdentifier,
     pub columns: Vec<Identifier>,
-    pub table_name: Identifier,
+    pub table_name: NamespacedIdentifier,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexInfo {
+    /// The index's own name. Table-relative (not namespaced) when reported as
+    /// part of a [`TableInfo`]; the full namespaced name otherwise.
     pub name: RawIdentifier,
     pub columns: Vec<Identifier>,
-    pub table_name: RawIdentifier,
+    pub table_name: NamespacedIdentifier,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequenceInfo {
+    /// The sequence's own name. Table-relative (not namespaced) when reported as
+    /// part of a [`TableInfo`]; the full namespaced name otherwise.
     pub name: RawIdentifier,
     pub column_name: Identifier,
-    pub table_name: Identifier,
+    pub table_name: NamespacedIdentifier,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessChangeInfo {
-    pub table_name: Identifier,
+    pub table_name: NamespacedIdentifier,
     pub new_access: TableAccess,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleInfo {
-    pub table_name: Identifier,
+    pub table_name: NamespacedIdentifier,
     pub function_name: Identifier,
     pub function_kind: FunctionKind,
 }
@@ -263,7 +317,7 @@ pub struct RlsInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnChanges {
-    pub table_name: Identifier,
+    pub table_name: NamespacedIdentifier,
     pub changes: Vec<ColumnChange>,
 }
 
@@ -273,33 +327,52 @@ pub enum ColumnChange {
         old_name: Identifier,
         new_name: Identifier,
     },
+    /// `name` is a column, or a path into one, like `contents.Variant.field`.
     TypeChanged {
-        name: Identifier,
+        name: String,
         old_type: AlgebraicType,
         new_type: AlgebraicType,
+    },
+    Added {
+        name: String,
+        type_name: AlgebraicType,
+    },
+    Removed {
+        name: String,
+        type_name: AlgebraicType,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ManualMigrationInfo {
+    /// The hash of the old schema, which selected this migration.
+    pub schema_hash: Hash,
+    /// The tables the migration recreates, with how their columns change.
+    pub changed_tables: Vec<ColumnChanges>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewColumns {
-    pub table_name: Identifier,
+    pub table_name: NamespacedIdentifier,
     pub columns: Vec<ColumnInfo>,
 }
 
-// Data extraction functions (these replace the original print functions' data gathering logic)
 fn extract_table_info(
-    table: <TableDef as crate::def::ModuleDefLookup>::Key<'_>,
-    plan: &super::AutoMigratePlan,
+    key: ModuleItemKey<'_, TableDef>,
+    plan: &super::MigratePlan,
 ) -> Result<TableInfo, FormattingErrors> {
-    let table_def = plan.new.table(table).ok_or_else(|| FormattingErrors::TableNotFound {
-        table: table.to_string().into(),
-    })?;
+    let (owning_def, table_def) = plan
+        .new
+        .find_table(key)
+        .ok_or_else(|| FormattingErrors::TableNotFound {
+            table: (&*joined(key)).into(),
+        })?;
 
     let columns = table_def
         .columns
         .iter()
         .map(|column| {
-            let type_name = WithTypespace::new(plan.new.typespace(), &column.ty)
+            let type_name = WithTypespace::new(owning_def.typespace(), &column.ty)
                 .resolve_refs()
                 .map_err(|_| FormattingErrors::TypeResolution)?;
             Ok(ColumnInfo {
@@ -326,7 +399,7 @@ fn extract_table_info(
                         Ok(column.name.clone())
                     })
                     .collect::<Result<Vec<_>, FormattingErrors>>()?,
-                table_name: table_def.name.clone(),
+                table_name: joined(key),
             })
         })
         .collect::<Result<Vec<_>, FormattingErrors>>()?;
@@ -349,7 +422,7 @@ fn extract_table_info(
             Ok(IndexInfo {
                 name: index.name.clone(),
                 columns,
-                table_name: table_def.name.clone().into(),
+                table_name: joined(key),
             })
         })
         .collect::<Result<Vec<_>, FormattingErrors>>()?;
@@ -365,19 +438,19 @@ fn extract_table_info(
             Ok(SequenceInfo {
                 name: sequence.name.clone(),
                 column_name: column.name.clone(),
-                table_name: table_def.name.clone(),
+                table_name: joined(key),
             })
         })
         .collect::<Result<Vec<_>, FormattingErrors>>()?;
 
     let schedule = table_def.schedule.as_ref().map(|schedule| ScheduleInfo {
-        table_name: table_def.name.clone(),
+        table_name: joined(key),
         function_name: schedule.function_name.clone(),
         function_kind: schedule.function_kind,
     });
 
     Ok(TableInfo {
-        name: table_def.name.clone().into(),
+        name: joined(key),
         is_system: table_def.table_type == TableType::System,
         access: table_def.table_access,
         columns,
@@ -388,22 +461,21 @@ fn extract_table_info(
     })
 }
 
-fn extract_view_info(
-    view: <ViewDef as crate::def::ModuleDefLookup>::Key<'_>,
-    module_def: &ModuleDef,
-) -> Result<ViewInfo, FormattingErrors> {
-    let view_def = module_def.view(view).ok_or_else(|| FormattingErrors::ViewNotFound {
-        view: view.to_string().into(),
-    })?;
+fn extract_view_info(key: ModuleItemKey<'_, ViewDef>, module_def: &ModuleDef) -> Result<ViewInfo, FormattingErrors> {
+    let (owning_def, view_def) = module_def
+        .find_view(key)
+        .ok_or_else(|| FormattingErrors::ViewNotFound {
+            view: (&*joined(key)).into(),
+        })?;
 
-    let name = view_def.name.clone().into();
+    let name = joined(key);
     let is_anonymous = view_def.is_anonymous;
 
     let params = view_def
         .param_columns
         .iter()
         .map(|column| {
-            let type_name = WithTypespace::new(module_def.typespace(), &column.ty)
+            let type_name = WithTypespace::new(owning_def.typespace(), &column.ty)
                 .resolve_refs()
                 .map_err(|_| FormattingErrors::TypeResolution)?;
             Ok(ViewParamInfo {
@@ -417,7 +489,7 @@ fn extract_view_info(
         .return_columns
         .iter()
         .map(|column| {
-            let type_name = WithTypespace::new(module_def.typespace(), &column.ty)
+            let type_name = WithTypespace::new(owning_def.typespace(), &column.ty)
                 .resolve_refs()
                 .map_err(|_| FormattingErrors::TypeResolution)?;
             Ok(ViewColumnInfo {
@@ -435,14 +507,12 @@ fn extract_view_info(
     })
 }
 
-fn extract_index_info(
-    index: <crate::def::IndexDef as ModuleDefLookup>::Key<'_>,
-    module_def: &ModuleDef,
-) -> Result<IndexInfo, FormattingErrors> {
-    let table_def = module_def
-        .stored_in_table_def(index)
+fn extract_index_info(key: ModuleItemKey<'_, IndexDef>, module_def: &ModuleDef) -> Result<IndexInfo, FormattingErrors> {
+    let (namespace, name) = key;
+    let (_, table_def) = module_def
+        .find_storing_table(namespace, name)
         .ok_or(FormattingErrors::IndexNotFound)?;
-    let index_def = table_def.indexes.get(index).ok_or(FormattingErrors::IndexNotFound)?;
+    let index_def: &IndexDef = module_def.lookup(key).ok_or(FormattingErrors::IndexNotFound)?;
 
     let columns = index_def
         .algorithm
@@ -457,21 +527,19 @@ fn extract_index_info(
     Ok(IndexInfo {
         name: index_def.name.clone(),
         columns,
-        table_name: table_def.name.clone().into(),
+        table_name: namespace.join(table_def.name.clone()),
     })
 }
 
 fn extract_constraint_info(
-    constraint: <crate::def::ConstraintDef as ModuleDefLookup>::Key<'_>,
+    key: ModuleItemKey<'_, ConstraintDef>,
     module_def: &ModuleDef,
 ) -> Result<ConstraintInfo, FormattingErrors> {
-    let table_def = module_def
-        .stored_in_table_def(constraint)
+    let (namespace, name) = key;
+    let (_, table_def) = module_def
+        .find_storing_table(namespace, name)
         .ok_or(FormattingErrors::ConstraintNotFound)?;
-    let constraint_def = table_def
-        .constraints
-        .get(constraint)
-        .ok_or(FormattingErrors::ConstraintNotFound)?;
+    let constraint_def: &ConstraintDef = module_def.lookup(key).ok_or(FormattingErrors::ConstraintNotFound)?;
 
     let ConstraintData::Unique(unique_constraint_data) = &constraint_def.data;
     let columns = unique_constraint_data
@@ -486,21 +554,19 @@ fn extract_constraint_info(
     Ok(ConstraintInfo {
         name: constraint_def.name.clone(),
         columns,
-        table_name: table_def.name.clone(),
+        table_name: namespace.join(table_def.name.clone()),
     })
 }
 
 fn extract_sequence_info(
-    sequence: <crate::def::SequenceDef as ModuleDefLookup>::Key<'_>,
+    key: ModuleItemKey<'_, SequenceDef>,
     module_def: &ModuleDef,
 ) -> Result<SequenceInfo, FormattingErrors> {
-    let table_def = module_def
-        .stored_in_table_def(sequence)
+    let (namespace, name) = key;
+    let (_, table_def) = module_def
+        .find_storing_table(namespace, name)
         .ok_or(FormattingErrors::SequenceNotFound)?;
-    let sequence_def = table_def
-        .sequences
-        .get(sequence)
-        .ok_or(FormattingErrors::SequenceNotFound)?;
+    let sequence_def: &SequenceDef = module_def.lookup(key).ok_or(FormattingErrors::SequenceNotFound)?;
 
     let column = table_def
         .get_column(sequence_def.column)
@@ -509,45 +575,55 @@ fn extract_sequence_info(
     Ok(SequenceInfo {
         name: sequence_def.name.clone(),
         column_name: column.name.clone(),
-        table_name: table_def.name.clone(),
+        table_name: namespace.join(table_def.name.clone()),
     })
 }
 
 fn extract_access_change_info(
-    table: <TableDef as ModuleDefLookup>::Key<'_>,
-    plan: &super::AutoMigratePlan,
+    key: ModuleItemKey<'_, TableDef>,
+    plan: &super::MigratePlan,
 ) -> Result<AccessChangeInfo, FormattingErrors> {
-    let table_def = plan.new.table(table).ok_or_else(|| FormattingErrors::TableNotFound {
-        table: table.to_string().into(),
-    })?;
+    let (_, table_def) = plan
+        .new
+        .find_table(key)
+        .ok_or_else(|| FormattingErrors::TableNotFound {
+            table: (&*joined(key)).into(),
+        })?;
 
     Ok(AccessChangeInfo {
-        table_name: table_def.name.clone(),
+        table_name: joined(key),
         new_access: table_def.table_access,
     })
 }
 
 fn extract_schedule_info(
-    schedule_table: <ScheduleDef as ModuleDefLookup>::Key<'_>,
+    schedule_name: ModuleItemKey<'_, ScheduleDef>,
     module_def: &ModuleDef,
 ) -> Result<ScheduleInfo, FormattingErrors> {
+    // Schedules are keyed by their own name; the table they annotate is the one that stores them.
+    let (namespace, name) = schedule_name;
     let schedule_def: &ScheduleDef = module_def
-        .lookup(schedule_table)
+        .lookup(schedule_name)
+        .ok_or(FormattingErrors::ScheduleNotFound)?;
+    let (_, table_def) = module_def
+        .find_storing_table(namespace, name.as_raw())
         .ok_or(FormattingErrors::ScheduleNotFound)?;
 
     Ok(ScheduleInfo {
-        table_name: schedule_def.name.clone(),
+        table_name: namespace.join(table_def.name.clone()),
         function_name: schedule_def.function_name.clone(),
         function_kind: schedule_def.function_kind,
     })
 }
 
 fn extract_rls_info(
-    rls: <RawRowLevelSecurityDefV9 as ModuleDefLookup>::Key<'_>,
-    plan: &super::AutoMigratePlan,
+    rls: ModuleItemKey<'_, RawRowLevelSecurityDefV9>,
+    plan: &super::MigratePlan,
 ) -> Result<Option<RlsInfo>, FormattingErrors> {
-    // Skip if policy unchanged (implementation detail workaround)
-    if plan.old.lookup::<RawRowLevelSecurityDefV9>(rls) == plan.new.lookup::<RawRowLevelSecurityDefV9>(rls) {
+    let in_old = plan.old.row_level_security().any(|r| r.sql == *rls);
+    let in_new = plan.new.row_level_security().any(|r| r.sql == *rls);
+    // Skip if policy is unchanged (present in both old and new).
+    if in_old == in_new {
         return Ok(None);
     }
 
@@ -557,15 +633,21 @@ fn extract_rls_info(
 }
 
 fn extract_column_changes(
-    table: <TableDef as ModuleDefLookup>::Key<'_>,
-    plan: &super::AutoMigratePlan,
+    key: ModuleItemKey<'_, TableDef>,
+    plan: &super::MigratePlan,
 ) -> Result<ColumnChanges, FormattingErrors> {
-    let old_table = plan.old.table(table).ok_or_else(|| FormattingErrors::TableNotFound {
-        table: table.to_string().into(),
-    })?;
-    let new_table = plan.new.table(table).ok_or_else(|| FormattingErrors::TableNotFound {
-        table: table.to_string().into(),
-    })?;
+    let (old_owning, old_table) = plan
+        .old
+        .find_table(key)
+        .ok_or_else(|| FormattingErrors::TableNotFound {
+            table: (&*joined(key)).into(),
+        })?;
+    let (new_owning, new_table) = plan
+        .new
+        .find_table(key)
+        .ok_or_else(|| FormattingErrors::TableNotFound {
+            table: (&*joined(key)).into(),
+        })?;
 
     let mut changes = Vec::new();
 
@@ -579,14 +661,14 @@ fn extract_column_changes(
                 });
             }
             if old_col.ty != new_col.ty {
-                let old_type = WithTypespace::new(plan.old.typespace(), &old_col.ty)
+                let old_type = WithTypespace::new(old_owning.typespace(), &old_col.ty)
                     .resolve_refs()
                     .map_err(|_| FormattingErrors::TypeResolution)?;
-                let new_type = WithTypespace::new(plan.new.typespace(), &new_col.ty)
+                let new_type = WithTypespace::new(new_owning.typespace(), &new_col.ty)
                     .resolve_refs()
                     .map_err(|_| FormattingErrors::TypeResolution)?;
                 changes.push(ColumnChange::TypeChanged {
-                    name: new_col.name.clone(),
+                    name: new_col.name.to_string(),
                     old_type,
                     new_type,
                 });
@@ -595,26 +677,32 @@ fn extract_column_changes(
     }
 
     Ok(ColumnChanges {
-        table_name: new_table.name.clone(),
+        table_name: joined(key),
         changes,
     })
 }
 
 fn extract_new_columns(
-    table: <TableDef as ModuleDefLookup>::Key<'_>,
-    plan: &super::AutoMigratePlan,
+    key: ModuleItemKey<'_, TableDef>,
+    plan: &super::MigratePlan,
 ) -> Result<NewColumns, FormattingErrors> {
-    let table_def = plan.new.table(table).ok_or_else(|| FormattingErrors::TableNotFound {
-        table: table.to_string().into(),
-    })?;
-    let old_table_def = plan.old.table(table).ok_or_else(|| FormattingErrors::TableNotFound {
-        table: table.to_string().into(),
-    })?;
+    let (new_owning, table_def) = plan
+        .new
+        .find_table(key)
+        .ok_or_else(|| FormattingErrors::TableNotFound {
+            table: (&*joined(key)).into(),
+        })?;
+    let (_, old_table_def) = plan
+        .old
+        .find_table(key)
+        .ok_or_else(|| FormattingErrors::TableNotFound {
+            table: (&*joined(key)).into(),
+        })?;
 
     let mut new_columns = Vec::new();
     for column in &table_def.columns {
         if !old_table_def.columns.iter().any(|c| c.col_id == column.col_id) {
-            let type_name = WithTypespace::new(plan.new.typespace(), &column.ty)
+            let type_name = WithTypespace::new(new_owning.typespace(), &column.ty)
                 .resolve_refs()
                 .map_err(|_| FormattingErrors::TypeResolution)?;
             new_columns.push(ColumnInfo {
@@ -626,7 +714,132 @@ fn extract_new_columns(
     }
 
     Ok(NewColumns {
-        table_name: table_def.name.clone(),
+        table_name: joined(key),
         columns: new_columns,
     })
+}
+
+fn extract_manual_migration_info(
+    manual: &ManualMigrateData<'_>,
+    plan: &super::MigratePlan,
+) -> Result<ManualMigrationInfo, FormattingErrors> {
+    let changed_tables = manual
+        .changed_tables
+        .iter()
+        .map(|&table| extract_recreated_columns(table, plan))
+        .collect::<Result<Vec<_>, FormattingErrors>>()?;
+
+    Ok(ManualMigrationInfo {
+        schema_hash: manual.hash,
+        changed_tables,
+    })
+}
+
+/// Unlike `extract_column_changes`, this matches columns by name,
+/// since a recreated table may reorder, add or remove them.
+fn extract_recreated_columns(
+    key: ModuleItemKey<'_, TableDef>,
+    plan: &super::MigratePlan,
+) -> Result<ColumnChanges, FormattingErrors> {
+    let not_found = || FormattingErrors::TableNotFound {
+        table: (&*joined(key)).into(),
+    };
+    let (old_owning, old_table) = plan.old.find_table(key).ok_or_else(not_found)?;
+    let (new_owning, new_table) = plan.new.find_table(key).ok_or_else(not_found)?;
+    let resolve = |owning: &ModuleDef, ty: &AlgebraicType| {
+        WithTypespace::new(owning.typespace(), ty)
+            .resolve_refs()
+            .map_err(|_| FormattingErrors::TypeResolution)
+    };
+    let old_columns = old_table
+        .columns
+        .iter()
+        .map(|c| Ok((c.name.to_string(), resolve(old_owning, &c.ty)?)))
+        .collect::<Result<Vec<_>, FormattingErrors>>()?;
+    let new_columns = new_table
+        .columns
+        .iter()
+        .map(|c| Ok((c.name.to_string(), resolve(new_owning, &c.ty)?)))
+        .collect::<Result<Vec<_>, FormattingErrors>>()?;
+
+    let mut changes = Vec::new();
+    diff_members("", &old_columns, &new_columns, &mut changes);
+
+    Ok(ColumnChanges {
+        table_name: joined(key),
+        changes,
+    })
+}
+
+/// Pushes the changes between two lists of named members (columns, fields or variants),
+/// matching members by name.
+fn diff_members(
+    prefix: &str,
+    old: &[(String, AlgebraicType)],
+    new: &[(String, AlgebraicType)],
+    changes: &mut Vec<ColumnChange>,
+) {
+    for (name, new_ty) in new {
+        let path = format!("{prefix}{name}");
+        match old.iter().find(|(old_name, _)| old_name == name) {
+            Some((_, old_ty)) => diff_types(path, old_ty, new_ty, changes),
+            None => changes.push(ColumnChange::Added {
+                name: path,
+                type_name: new_ty.clone(),
+            }),
+        }
+    }
+    for (name, old_ty) in old {
+        if !new.iter().any(|(new_name, _)| new_name == name) {
+            changes.push(ColumnChange::Removed {
+                name: format!("{prefix}{name}"),
+                type_name: old_ty.clone(),
+            });
+        }
+    }
+}
+
+/// Pushes the innermost changes between two resolved types,
+/// so a change deep inside a large type doesn't print the whole type.
+fn diff_types(path: String, old: &AlgebraicType, new: &AlgebraicType, changes: &mut Vec<ColumnChange>) {
+    if old == new {
+        return;
+    }
+    let found = changes.len();
+    match (old, new) {
+        (AlgebraicType::Product(old_ty), AlgebraicType::Product(new_ty)) => {
+            let members = |ty: &spacetimedb_sats::ProductType| {
+                let elements = ty.elements.iter().enumerate();
+                elements
+                    .map(|(i, e)| (member_name(e.name.as_deref(), i), e.algebraic_type.clone()))
+                    .collect::<Vec<_>>()
+            };
+            diff_members(&format!("{path}."), &members(old_ty), &members(new_ty), changes);
+        }
+        (AlgebraicType::Sum(old_ty), AlgebraicType::Sum(new_ty)) => {
+            let members = |ty: &spacetimedb_sats::SumType| {
+                let variants = ty.variants.iter().enumerate();
+                variants
+                    .map(|(i, v)| (member_name(v.name.as_deref(), i), v.algebraic_type.clone()))
+                    .collect::<Vec<_>>()
+            };
+            diff_members(&format!("{path}."), &members(old_ty), &members(new_ty), changes);
+        }
+        (AlgebraicType::Array(old_ty), AlgebraicType::Array(new_ty)) => {
+            diff_types(format!("{path}[]"), &old_ty.elem_ty, &new_ty.elem_ty, changes);
+        }
+        _ => {}
+    }
+    // Nothing differed member by member, e.g. members were reordered, so report the whole type.
+    if changes.len() == found {
+        changes.push(ColumnChange::TypeChanged {
+            name: path,
+            old_type: old.clone(),
+            new_type: new.clone(),
+        });
+    }
+}
+
+fn member_name(name: Option<&str>, index: usize) -> String {
+    name.map_or_else(|| index.to_string(), str::to_owned)
 }

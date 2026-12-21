@@ -46,6 +46,18 @@ struct TemplatesList {
     templates: Vec<TemplateDefinition>,
 }
 
+#[derive(Default, Deserialize)]
+struct TemplateFileMetadata {
+    // Paths are relative to this template and include all descendants of a directory.
+    #[serde(default)]
+    file_requirements: HashMap<String, TemplateFileRequirements>,
+}
+
+#[derive(Deserialize)]
+struct TemplateFileRequirements {
+    min_dotnet_version: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateType {
     Builtin,
@@ -203,7 +215,7 @@ pub fn cli() -> clap::Command {
             Arg::new("native-aot")
                 .long("native-aot")
                 .action(clap::ArgAction::SetTrue)
-                .help("Configure C# project for NativeAOT-LLVM compilation (experimental, Windows only)"),
+                .help("Configure C# project for NativeAOT-LLVM compilation (experimental; supported on Windows, and on Linux with .NET 10)"),
         )
         .arg(
             common_args::dotnet_version().help("Target .NET SDK major version for C# projects (e.g. 8 or 10). Defaults to 10 except on macOS or when only .NET 8 is installed."),
@@ -565,6 +577,18 @@ pub async fn exec_with_options(config: &mut Config, options: &InitOptions) -> an
         None
     };
 
+    // Add NativeAOT-LLVM project configuration for C# projects when:
+    //   - --native-aot was explicitly specified, OR
+    //   - .NET 10 was selected/detected as the target
+    let needs_native_aot = if template_config.server_lang == Some(ServerLanguage::Csharp) {
+        options.native_aot || dotnet_major == Some(10)
+    } else {
+        false
+    };
+    if needs_native_aot {
+        common_args::ensure_nativeaot_supported_on_host(dotnet_major)?;
+    }
+
     ensure_empty_directory(
         &template_config.project_name,
         &template_config.project_path,
@@ -574,18 +598,11 @@ pub async fn exec_with_options(config: &mut Config, options: &InitOptions) -> an
         &template_config,
         &template_config.project_path,
         is_server_only,
+        &local_database_name,
         dotnet_major,
     )
     .await?;
 
-    // Add NativeAOT-LLVM project configuration for C# projects when:
-    //   - --native-aot was explicitly specified, OR
-    //   - .NET 10 was selected/detected as the target
-    let needs_native_aot = if template_config.server_lang == Some(ServerLanguage::Csharp) {
-        options.native_aot || dotnet_major == Some(10)
-    } else {
-        false
-    };
     if needs_native_aot {
         let server_dir = template_config.project_path.join("spacetimedb");
         add_native_aot_packages_to_csproj(&server_dir, dotnet_major)?;
@@ -642,7 +659,7 @@ pub async fn exec_with_options(config: &mut Config, options: &InitOptions) -> an
     }
 
     if !options.skip_next_steps {
-        print_next_steps(&template_config, &project_path)?;
+        print_next_steps(&template_config, &local_database_name, &project_path)?;
     }
 
     Ok(project_path)
@@ -1076,6 +1093,23 @@ fn to_major_minor_patch_wildcard(version: &str) -> String {
     }
 }
 
+/// Templates keep a `generate` script that regenerates their checked-in
+/// bindings with `cargo run -p gen-bindings`. That tool only exists inside the
+/// SpacetimeDB repository, so in a user's project the script can only fail.
+/// Users regenerate bindings with `spacetime generate` (or the template's
+/// `spacetime:generate` script) instead.
+const MONOREPO_ONLY_SCRIPT_MARKER: &str = "gen-bindings";
+
+fn remove_monorepo_only_scripts(package: &mut serde_json::Value) {
+    if let Some(scripts) = package.get_mut("scripts").and_then(|s| s.as_object_mut()) {
+        scripts.retain(|_, command| {
+            !command
+                .as_str()
+                .is_some_and(|command| command.contains(MONOREPO_ONLY_SCRIPT_MARKER))
+        });
+    }
+}
+
 fn update_package_json(dir: &Path, package_name: &str) -> anyhow::Result<()> {
     let package_path = dir.join("package.json");
     if !package_path.exists() {
@@ -1093,6 +1127,8 @@ fn update_package_json(dir: &Path, package_name: &str) -> anyhow::Result<()> {
     {
         deps["spacetimedb"] = json!(to_major_minor_patch_wildcard(get_spacetimedb_typescript_version()));
     }
+
+    remove_monorepo_only_scripts(&mut package);
 
     let updated_content = serde_json::to_string_pretty(&package)?;
     fs::write(package_path, updated_content)?;
@@ -1127,9 +1163,28 @@ fn update_cargo_toml_name(dir: &Path, package_name: &str) -> anyhow::Result<()> 
         }
     }
 
-    if let Some(deps_item) = doc.get_mut("dependencies")
-        && let Some(deps_table) = deps_item.as_table_mut()
-    {
+    update_cargo_dependency_tables(doc.as_table_mut(), &patch_wildcard);
+    if let Some(targets) = doc.get_mut("target").and_then(Item::as_table_mut) {
+        for (_, target) in targets.iter_mut() {
+            if let Some(table) = target.as_table_mut() {
+                update_cargo_dependency_tables(table, &patch_wildcard);
+            }
+        }
+    }
+
+    let updated = doc.to_string();
+    if updated != original {
+        fs::write(cargo_path, updated)?;
+    }
+    Ok(())
+}
+
+/// Resolve repository dependencies in each Cargo dependency kind.
+fn update_cargo_dependency_tables(table: &mut toml_edit::Table, patch_wildcard: &str) {
+    for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        let Some(deps_table) = table.get_mut(kind).and_then(Item::as_table_mut) else {
+            continue;
+        };
         let keys: Vec<String> = deps_table.iter().map(|(k, _)| k.to_string()).collect();
         for key in keys {
             if let Some(dep_item) = deps_table.get_mut(&key)
@@ -1142,7 +1197,7 @@ fn update_cargo_toml_name(dir: &Path, package_name: &str) -> anyhow::Result<()> 
                             set_dependency_version(dep_item, patch_wildcard.as_str(), true);
                         }
                     } else if key == "spacetimedb-sdk" {
-                        set_dependency_version(dep_item, patch_wildcard.as_str(), true);
+                        set_dependency_version(dep_item, patch_wildcard, true);
                     }
                     continue;
                 }
@@ -1160,12 +1215,6 @@ fn update_cargo_toml_name(dir: &Path, package_name: &str) -> anyhow::Result<()> 
             }
         }
     }
-
-    let updated = doc.to_string();
-    if updated != original {
-        fs::write(cargo_path, updated)?;
-    }
-    Ok(())
 }
 
 pub fn update_csproj_server_to_nuget(dir: &Path) -> anyhow::Result<()> {
@@ -1299,10 +1348,9 @@ fn get_spacetimedb_csharp_clientsdk_version() -> String {
 
 /// Writes a `.env.local` file that includes all common
 /// frontend environment variable variants for SpacetimeDB.
-fn write_typescript_client_env_file(client_dir: &Path, module_name: &str, use_local: bool) -> anyhow::Result<()> {
+fn write_typescript_client_env_file(client_dir: &Path, db_name: &str, use_local: bool) -> anyhow::Result<()> {
     let env_path = client_dir.join(".env.local");
 
-    let db_name = module_name;
     let host = if use_local {
         "ws://localhost:3000"
     } else {
@@ -1348,12 +1396,13 @@ pub async fn init_from_template(
     config: &TemplateConfig,
     project_path: &Path,
     is_server_only: bool,
+    database_name: &str,
     dotnet_major: Option<u8>,
 ) -> anyhow::Result<()> {
     println!("{}", "Initializing project from template...".cyan());
 
     match config.template_type {
-        TemplateType::Builtin => init_builtin(config, project_path, is_server_only, dotnet_major)?,
+        TemplateType::Builtin => init_builtin(config, project_path, is_server_only, database_name, dotnet_major)?,
         TemplateType::GitHub => init_github_template(config, project_path, is_server_only)?,
         TemplateType::Empty => init_empty(config, project_path, dotnet_major)?,
     }
@@ -1370,6 +1419,7 @@ fn init_builtin(
     config: &TemplateConfig,
     project_path: &Path,
     is_server_only: bool,
+    database_name: &str,
     dotnet_major: Option<u8>,
 ) -> anyhow::Result<()> {
     let template_def = config
@@ -1378,6 +1428,8 @@ fn init_builtin(
         .ok_or_else(|| anyhow::anyhow!("Template definition missing"))?;
 
     let template_files = embedded::get_template_files();
+    let dotnet_major = (config.server_lang == Some(ServerLanguage::Csharp))
+        .then(|| dotnet_major.unwrap_or_else(resolve_default_dotnet_major));
 
     if !is_server_only {
         println!(
@@ -1386,7 +1438,7 @@ fn init_builtin(
         );
         let client_source = &template_def.client_source;
         if let Some(files) = template_files.get(client_source.as_str()) {
-            copy_embedded_files(files, project_path)?;
+            copy_embedded_files(files, project_path, dotnet_major)?;
         } else {
             anyhow::bail!("Client template not found: {}", client_source);
         }
@@ -1395,7 +1447,7 @@ fn init_builtin(
         match config.client_lang {
             Some(ClientLanguage::TypeScript) => {
                 update_package_json(project_path, &config.project_name)?;
-                write_typescript_client_env_file(project_path, &config.project_name, config.use_local)?;
+                write_typescript_client_env_file(project_path, database_name, config.use_local)?;
                 println!(
                     "{}",
                     "Note: Run 'npm install' in the project directory to install dependencies".yellow()
@@ -1418,7 +1470,7 @@ fn init_builtin(
     let server_dir = project_path.join("spacetimedb");
     let server_source = &template_def.server_source;
     if let Some(files) = template_files.get(server_source.as_str()) {
-        copy_embedded_files(files, &server_dir)?;
+        copy_embedded_files(files, &server_dir, dotnet_major)?;
     } else {
         anyhow::bail!("Server template not found: {}", server_source);
     }
@@ -1447,10 +1499,22 @@ fn init_builtin(
     Ok(())
 }
 
-fn copy_embedded_files(files: &HashMap<&str, &str>, target_dir: &Path) -> anyhow::Result<()> {
+fn copy_embedded_files(files: &HashMap<&str, &str>, target_dir: &Path, dotnet_major: Option<u8>) -> anyhow::Result<()> {
+    let metadata: TemplateFileMetadata = files
+        .get(".template.json")
+        .map(|content| serde_json::from_str(content))
+        .transpose()
+        .context("Invalid template file requirements")?
+        .unwrap_or_default();
     for (file_path, content) in files {
         // Skip .template.json files - they're only for template metadata
         if file_path.ends_with(".template.json") {
+            continue;
+        }
+        if metadata.file_requirements.iter().any(|(path, requirements)| {
+            Path::new(file_path).starts_with(path)
+                && !dotnet_major.is_some_and(|major| major >= requirements.min_dotnet_version)
+        }) {
             continue;
         }
 
@@ -1458,7 +1522,20 @@ fn copy_embedded_files(files: &HashMap<&str, &str>, target_dir: &Path) -> anyhow
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&full_path, content)?;
+        if full_path.extension().is_some_and(|extension| extension == "csproj")
+            && csproj_has_package_reference(content, "SpacetimeDB.Testing", None)
+        {
+            fs::write(
+                &full_path,
+                upsert_package_reference_text(
+                    content,
+                    "SpacetimeDB.Testing",
+                    &get_spacetimedb_csharp_runtime_version(),
+                ),
+            )?;
+        } else {
+            fs::write(&full_path, content)?;
+        }
     }
     Ok(())
 }
@@ -1529,7 +1606,7 @@ fn init_empty_cpp_server(server_dir: &Path, _project_name: &str) -> anyhow::Resu
     init_cpp_project(server_dir)
 }
 
-fn print_next_steps(config: &TemplateConfig, _project_path: &Path) -> anyhow::Result<()> {
+fn print_next_steps(config: &TemplateConfig, database_name: &str, _project_path: &Path) -> anyhow::Result<()> {
     println!();
     println!("{}", "Next steps:".bold());
 
@@ -1547,7 +1624,7 @@ fn print_next_steps(config: &TemplateConfig, _project_path: &Path) -> anyhow::Re
             println!(
                 "  spacetime publish --module-path spacetimedb {}{}",
                 if config.use_local { "--server local " } else { "" },
-                config.project_name
+                database_name
             );
             println!("  spacetime generate --lang rust --out-dir src/module_bindings --module-path spacetimedb");
             println!("  cargo run");
@@ -1557,7 +1634,7 @@ fn print_next_steps(config: &TemplateConfig, _project_path: &Path) -> anyhow::Re
             println!(
                 "  spacetime publish --module-path spacetimedb {}{}",
                 if config.use_local { "--server local " } else { "" },
-                config.project_name
+                database_name
             );
             println!("  spacetime generate --lang typescript --out-dir src/module_bindings --module-path spacetimedb");
             println!("  npm run dev");
@@ -1566,7 +1643,7 @@ fn print_next_steps(config: &TemplateConfig, _project_path: &Path) -> anyhow::Re
             println!(
                 "  spacetime publish --module-path spacetimedb {}{}",
                 if config.use_local { "--server local " } else { "" },
-                config.project_name
+                database_name
             );
             println!("  spacetime generate --lang csharp --out-dir module_bindings --module-path spacetimedb");
         }
@@ -1576,7 +1653,7 @@ fn print_next_steps(config: &TemplateConfig, _project_path: &Path) -> anyhow::Re
                 println!(
                     "  spacetime publish --module-path spacetimedb {}{}",
                     if config.use_local { "--server local " } else { "" },
-                    config.project_name
+                    database_name
                 );
                 println!(
                     "  spacetime generate --lang typescript --out-dir src/module_bindings --module-path spacetimedb"
@@ -1589,7 +1666,7 @@ fn print_next_steps(config: &TemplateConfig, _project_path: &Path) -> anyhow::Re
                 println!(
                     "  spacetime publish --module-path spacetimedb {}{}",
                     if config.use_local { "--server local " } else { "" },
-                    config.project_name
+                    database_name
                 );
                 println!("  spacetime generate --lang rust --out-dir src/module_bindings --module-path spacetimedb");
             }
@@ -1627,7 +1704,7 @@ fn check_for_cargo() -> bool {
     false
 }
 
-fn resolve_default_dotnet_major() -> u8 {
+pub(crate) fn resolve_default_dotnet_major() -> u8 {
     let installed_majors = installed_dotnet_sdk_majors();
     if let Some(reason) = dotnet8_default_reason(std::env::consts::OS, installed_majors.as_deref()) {
         match reason {
@@ -1898,16 +1975,37 @@ fn configure_csharp_project_files(project_path: &Path, dotnet_major: u8) -> anyh
     Ok(())
 }
 
+fn csproj_has_package_reference(content: &str, include: &str, version: Option<&str>) -> bool {
+    fn element_has_package_reference(element: &xmltree::Element, include: &str, version: Option<&str>) -> bool {
+        if element.name == "PackageReference"
+            && element.attributes.get("Include").map(String::as_str) == Some(include)
+            && version.is_none_or(|version| element.attributes.get("Version").map(String::as_str) == Some(version))
+        {
+            return true;
+        }
+
+        element.children.iter().any(|node| {
+            let xmltree::XMLNode::Element(child) = node else {
+                return false;
+            };
+            element_has_package_reference(child, include, version)
+        })
+    }
+
+    xmltree::Element::parse(content.as_bytes())
+        .map(|root| element_has_package_reference(&root, include, version))
+        .unwrap_or(false)
+}
+
 /// Adds NativeAOT-LLVM project configuration to an existing C# .csproj file and creates NuGet.Config.
 ///
 /// The configuration differs depending on the target .NET version:
 ///
 /// **.NET 8 AOT** (`--native-aot`): Keeps `net8.0` TFM and adds explicit ILCompiler.LLVM 8.0.0-*
-/// package references, gated on `EXPERIMENTAL_WASM_AOT=1`.
+/// package references, gated on `SPACETIMEDB_WASM_AOT=1`.
 ///
-/// **.NET 10 AOT**: Replaces the TFM with `net10.0` directly (no conditional needed since the
-/// project is definitively targeting .NET 10). ILCompiler.LLVM refs are provided transitively
-/// by the SpacetimeDB.Runtime NuGet package.
+/// **.NET 10 AOT**: The templates already reference ILCompiler.LLVM conditionally on
+/// `RuntimeIdentifier=wasi-wasm`, so the project needs no further changes.
 ///
 /// Both paths need a NuGet.Config with the dotnet-experimental feed for ILCompiler.LLVM resolution.
 fn add_native_aot_packages_to_csproj(project_path: &Path, dotnet_major: Option<u8>) -> anyhow::Result<()> {
@@ -1919,26 +2017,33 @@ fn add_native_aot_packages_to_csproj(project_path: &Path, dotnet_major: Option<u
     let content = std::fs::read_to_string(&csproj_path)?;
 
     let new_content = if dotnet_major == Some(8) {
-        // .NET 8 AOT: keep net8.0 TFM, add explicit ILCompiler.LLVM package references.
-        let native_aot_config = r#"
-  <ItemGroup Condition="'$(EXPERIMENTAL_WASM_AOT)' == '1'">
+        let has_net8_native_aot_refs =
+            csproj_has_package_reference(&content, "Microsoft.DotNet.ILCompiler.LLVM", Some("8.0.0-*"))
+                && csproj_has_package_reference(
+                    &content,
+                    "runtime.$(NETCoreSdkPortableRuntimeIdentifier).Microsoft.DotNet.ILCompiler.LLVM",
+                    Some("8.0.0-*"),
+                );
+
+        if has_net8_native_aot_refs {
+            content
+        } else {
+            // .NET 8 AOT: keep net8.0 TFM, add explicit ILCompiler.LLVM package references.
+            let native_aot_config = r#"
+  <ItemGroup Condition="'$(SPACETIMEDB_WASM_AOT)' == '1'">
     <PackageReference Include="Microsoft.DotNet.ILCompiler.LLVM" Version="8.0.0-*" />
     <PackageReference Include="runtime.$(NETCoreSdkPortableRuntimeIdentifier).Microsoft.DotNet.ILCompiler.LLVM" Version="8.0.0-*" />
   </ItemGroup>
 "#;
-        if let Some(pos) = content.rfind("</Project>") {
-            let (before, after) = content.split_at(pos);
-            format!("{}{}{}", before.trim_end(), native_aot_config, after)
-        } else {
-            anyhow::bail!("Invalid .csproj file: missing </Project> tag");
+            if let Some(pos) = content.rfind("</Project>") {
+                let (before, after) = content.split_at(pos);
+                format!("{}{}{}", before.trim_end(), native_aot_config, after)
+            } else {
+                anyhow::bail!("Invalid .csproj file: missing </Project> tag");
+            }
         }
     } else {
-        // .NET 10 AOT: directly set TFM to net10.0 (no conditional needed).
-        // ILCompiler.LLVM comes transitively via the SpacetimeDB.Runtime NuGet package.
-        content.replace(
-            "<TargetFramework>net8.0</TargetFramework>",
-            "<TargetFramework>net10.0</TargetFramework>",
-        )
+        content
     };
 
     std::fs::write(&csproj_path, new_content)?;
@@ -2386,6 +2491,66 @@ mod tests {
     }
 
     #[test]
+    fn test_update_package_json_removes_monorepo_only_scripts_from_every_template() {
+        let mut templates_with_monorepo_scripts = 0;
+        for (source, files) in embedded::get_template_files() {
+            let Some(original) = files.get("package.json") else {
+                continue;
+            };
+            let original: serde_json::Value = serde_json::from_str(original).unwrap();
+            let original_scripts = original["scripts"].as_object().cloned().unwrap_or_default();
+            if original_scripts
+                .values()
+                .any(|command| command.as_str().unwrap_or("").contains("gen-bindings"))
+            {
+                templates_with_monorepo_scripts += 1;
+            }
+
+            let temp = tempfile::TempDir::new().unwrap();
+            let package_json = temp.path().join("package.json");
+            std::fs::write(&package_json, serde_json::to_string(&original).unwrap()).unwrap();
+            update_package_json(temp.path(), "my-app").unwrap();
+            let updated: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&package_json).unwrap()).unwrap();
+            let updated_scripts = updated["scripts"].as_object().cloned().unwrap_or_default();
+
+            for (name, command) in &original_scripts {
+                let command = command.as_str().unwrap_or("");
+                if command.contains("gen-bindings") {
+                    assert!(
+                        !updated_scripts.contains_key(name),
+                        "{source}: script `{name}` needs the SpacetimeDB repo but was kept"
+                    );
+                } else {
+                    assert_eq!(
+                        updated_scripts.get(name).and_then(|c| c.as_str()),
+                        Some(command),
+                        "{source}: script `{name}` should be kept unchanged"
+                    );
+                }
+            }
+        }
+        // Guard against the marker going stale: if no template uses it any
+        // more, this test no longer checks anything.
+        assert!(
+            templates_with_monorepo_scripts > 0,
+            "no embedded template has a gen-bindings script; update MONOREPO_ONLY_SCRIPT_MARKER"
+        );
+    }
+
+    #[test]
+    fn test_update_package_json_keeps_package_without_scripts() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let package_json = temp.path().join("package.json");
+        std::fs::write(&package_json, r#"{ "name": "old-name" }"#).unwrap();
+
+        update_package_json(temp.path(), "new-name").unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(package_json).unwrap()).unwrap();
+        assert_eq!(parsed, serde_json::json!({ "name": "new-name" }));
+    }
+
+    #[test]
     fn test_update_cargo_toml_rewrites_spacetimedb_deps_to_patch_wildcards() {
         let temp = tempfile::TempDir::new().unwrap();
         let cargo_toml = temp.path().join("Cargo.toml");
@@ -2435,7 +2600,7 @@ bytes.workspace = true
         std::fs::write(
             &csproj,
             r#"<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup Condition="$(TargetFramework.StartsWith('net10.')) Or '$(EXPERIMENTAL_WASM_AOT)' == '1'">
+  <PropertyGroup Condition="$(TargetFramework.StartsWith('net10.')) Or '$(SPACETIMEDB_WASM_AOT)' == '1'">
     <PublishTrimmed>true</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup>
@@ -2451,7 +2616,7 @@ bytes.workspace = true
 
         let content = std::fs::read_to_string(csproj).unwrap();
         assert!(content
-            .contains("Condition=\"$(TargetFramework.StartsWith('net10.')) Or '$(EXPERIMENTAL_WASM_AOT)' == '1'\""));
+            .contains("Condition=\"$(TargetFramework.StartsWith('net10.')) Or '$(SPACETIMEDB_WASM_AOT)' == '1'\""));
         assert!(!content.contains("&apos;"));
         let root = xmltree::Element::parse(content.as_bytes()).unwrap();
         let runtime_version = root.children.iter().find_map(|node| {
@@ -2534,6 +2699,70 @@ bytes.workspace = true
     }
 
     #[test]
+    fn test_chat_csharp_tests_only_for_net10() {
+        let templates: TemplatesList = serde_json::from_str(embedded::get_templates_json()).unwrap();
+        for major in [8, 10] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let config = create_template_config_from_template_str(
+                "chat".to_string(),
+                temp.path().to_path_buf(),
+                "chat-console-cs",
+                &templates.templates,
+            )
+            .unwrap();
+            init_builtin(&config, temp.path(), false, "chat", Some(major)).unwrap();
+            let tests = temp.path().join("tests/Module.Tests.csproj");
+            assert_eq!(tests.exists(), major == 10);
+            if major == 10 {
+                let project = fs::read_to_string(tests).unwrap();
+                assert!(csproj_has_package_reference(
+                    &project,
+                    "SpacetimeDB.Testing",
+                    Some(&get_spacetimedb_csharp_runtime_version()),
+                ));
+                assert!(project.contains("<ProjectReference Include=\"../spacetimedb/StdbModule.csproj\""));
+            }
+        }
+    }
+
+    #[test]
+    fn test_template_file_requirements_apply_to_path_components() {
+        let files = HashMap::from_iter([
+            (
+                ".template.json",
+                r#"{"file_requirements":{"optional":{"min_dotnet_version":10}}}"#,
+            ),
+            ("optional/nested/example.txt", "conditional"),
+            ("optional-other/example.txt", "unconditional"),
+        ]);
+        for (major, included) in [(None, false), (Some(11), true)] {
+            let temp = tempfile::TempDir::new().unwrap();
+            copy_embedded_files(&files, temp.path(), major).unwrap();
+            assert_eq!(temp.path().join("optional/nested/example.txt").exists(), included);
+            assert!(temp.path().join("optional-other/example.txt").exists());
+        }
+    }
+
+    #[test]
+    fn test_add_native_aot_packages_does_not_duplicate_template_refs() {
+        for template in [
+            include_str!("../../../../templates/basic-cs/spacetimedb/StdbModule.csproj"),
+            include_str!("../../../../templates/chat-console-cs/spacetimedb/StdbModule.csproj"),
+        ] {
+            for dotnet_major in [8, 10] {
+                let temp = tempfile::TempDir::new().unwrap();
+                let csproj = temp.path().join("StdbModule.csproj");
+                let expected = csharp_csproj_for_target(template, dotnet_major).unwrap();
+                std::fs::write(&csproj, &expected).unwrap();
+
+                add_native_aot_packages_to_csproj(temp.path(), Some(dotnet_major)).unwrap();
+
+                assert_eq!(std::fs::read_to_string(csproj).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn test_create_default_spacetime_config_if_missing_creates_expected_config() {
         let temp = tempfile::TempDir::new().unwrap();
         let project_path = temp.path();
@@ -2605,5 +2834,39 @@ bytes.workspace = true
 
         let db = get_local_database_name(&options, "my-project", false).unwrap();
         assert_eq!(db, "my-explicit-db");
+    }
+
+    #[test]
+    fn test_init_builtin_typescript_client_env_uses_database_name() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let project_path = temp.path();
+
+        let templates: TemplatesList = serde_json::from_str(embedded::get_templates_json()).unwrap();
+        let config = create_template_config_from_template_str(
+            "my-app".to_string(),
+            project_path.to_path_buf(),
+            "react-ts",
+            &templates.templates,
+        )
+        .unwrap();
+
+        init_builtin(&config, project_path, false, "my-app-abc12", None).unwrap();
+
+        let env = std::fs::read_to_string(project_path.join(".env.local")).unwrap();
+        let db_names: Vec<&str> = env
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter(|(key, _)| key.ends_with("SPACETIMEDB_DB_NAME"))
+            .map(|(_, value)| value)
+            .collect();
+
+        assert!(
+            !db_names.is_empty(),
+            ".env.local should contain DB_NAME entries:\n{env}"
+        );
+        assert!(
+            db_names.iter().all(|name| *name == "my-app-abc12"),
+            "every DB_NAME should be the database name, not the project name:\n{env}"
+        );
     }
 }

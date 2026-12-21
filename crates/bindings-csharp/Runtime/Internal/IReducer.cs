@@ -1,15 +1,32 @@
 namespace SpacetimeDB.Internal;
 
 using System;
-using System.Text;
 using SpacetimeDB.BSATN;
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
+using System.Text;
+#endif
 
 public interface IReducerContext
 {
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
+    // A module instance belongs to one database for its whole life, so its Identity never changes.
+    private static Identity? databaseIdentity;
+#endif
+
     public static Identity GetDatabaseIdentity()
     {
-        FFI.identity(out var identity);
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        throw new NotSupportedException(
+            "Static database identity lookup is unavailable in managed module tests. Use the fixture or reducer context's DatabaseIdentity."
+        );
+#else
+        if (databaseIdentity is not { } identity)
+        {
+            FFI.identity(out identity);
+            databaseIdentity = identity;
+        }
         return identity;
+#endif
     }
 
     [Obsolete("IReducerContext.GetIdentity() is deprecated. Use GetDatabaseIdentity() instead.")]
@@ -22,19 +39,22 @@ public interface IReducer
 
     Lifecycle? Lifecycle { get; }
 
-    // This one is not static because we need to be able to store IReducer in a list.
-    void Invoke(BinaryReader reader, IReducerContext args);
-
     public static void VolatileNonatomicScheduleImmediate(string name, MemoryStream args)
     {
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        throw new NotSupportedException(
+            "VolatileNonatomicScheduleImmediate is unavailable in managed module tests. Call the function directly."
+        );
+#else
         var name_bytes = Encoding.UTF8.GetBytes(name);
         var args_bytes = args.ToArray();
 
         FFI.volatile_nonatomic_schedule_immediate(
             name_bytes,
-            (uint)name_bytes.Length,
+            name_bytes.Length,
             args_bytes,
-            (uint)args_bytes.Length
+            args_bytes.Length
         );
+#endif
     }
 }

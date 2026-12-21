@@ -2,18 +2,24 @@
 
 use crate::query_builder::{FromWhere, HasCols, LeftSemiJoin, RawQuery, RightSemiJoin, Table as QbTable};
 use crate::table::IndexAlgo;
-use crate::{sys, AnonymousViewContext, IterBuf, ReducerContext, ReducerResult, SpacetimeType, Table, ViewContext};
+use crate::{
+    sys, AnonymousViewContext, IterBuf, MigrationContext, ReducerContext, ReducerResult, SpacetimeType, Table,
+    ViewContext,
+};
 use spacetimedb_lib::bsatn::EncodeError;
 use spacetimedb_lib::db::raw_def::v10::{
-    CaseConversionPolicy, ExplicitNames as RawExplicitNames, RawModuleDefV10Builder,
+    CaseConversionPolicy, ExplicitNames as RawExplicitNames, RawEnvVarTypeV10, RawEnvironmentDeclarationV10,
+    RawMigrationDefV10, RawModuleDefV10Builder,
 };
 pub use spacetimedb_lib::db::raw_def::v9::Lifecycle as LifecycleReducer;
 use spacetimedb_lib::db::raw_def::v9::{RawIndexAlgorithm, TableType, ViewResultHeader};
-use spacetimedb_lib::de::{self, Deserialize, DeserializeOwned, Error as _, SeqProductAccess};
+#[cfg(any(target_arch = "wasm32", feature = "unstable"))]
+use spacetimedb_lib::de::DeserializeOwned;
+use spacetimedb_lib::de::{self, Deserialize, Error as _, SeqProductAccess};
 use spacetimedb_lib::sats::typespace::TypespaceBuilder;
 use spacetimedb_lib::sats::{impl_deserialize, impl_serialize, ProductTypeElement};
 use spacetimedb_lib::ser::{Serialize, SerializeSeqProduct};
-use spacetimedb_lib::{bsatn, AlgebraicType, ConnectionId, Identity, ProductType, RawModuleDef, Timestamp};
+use spacetimedb_lib::{bsatn, AlgebraicType, ConnectionId, Hash, Identity, ProductType, RawModuleDef, Timestamp};
 use spacetimedb_primitives::*;
 use std::convert::Infallible;
 use std::fmt;
@@ -167,6 +173,9 @@ pub trait FnInfo: ExplicitNames {
     /// Currently only views use this metadata.
     const VIEW_PRIMARY_KEY_COLUMNS: &'static [&'static str] = &[];
 
+    /// The source name of the outbox table whose results this reducer handles.
+    const ON_RESULT_OUTBOX: Option<&'static str> = None;
+
     /// The function to invoke.
     const INVOKE: Self::Invoke;
 
@@ -175,6 +184,25 @@ pub trait FnInfo: ExplicitNames {
     fn return_type(_ts: &mut impl TypespaceBuilder) -> Option<AlgebraicType> {
         None
     }
+}
+
+/// Metadata for a reducer handle generated from a remote module schema.
+///
+/// Unlike FnInfo, this does not describe a locally exported callable and
+/// therefore has no invocation function. It is used by module-side macros to
+/// typecheck calls into another database.
+pub trait RemoteReducer {
+    /// The reducer name in the remote module schema.
+    const NAME: &'static str;
+
+    /// Hash of the reducer signature as seen by the generated receiver bindings.
+    const SIGNATURE_HASH: &'static str;
+
+    /// Reducer argument product, excluding the reducer context.
+    ///
+    /// Fields preserve the remote reducer's parameter product order, matching the
+    /// signature hash and positional BSATN arguments.
+    type Args;
 }
 
 pub trait Procedure<'de, A: Args<'de>, Ret: IntoProcedureResult> {
@@ -447,6 +475,19 @@ impl ViewRegistrar<ViewContext> {
     {
         register_view::<A, I, T>(view)
     }
+
+    #[cfg(feature = "test-utils")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn register_for_tests<'a, A, I, T, V>(view: V)
+    where
+        A: Args<'a>,
+        T: ViewReturn,
+        I: FnInfo<Invoke = ViewFn>,
+        V: View<'a, A, T>,
+    {
+        register_view_for_tests::<A, I, T>(view)
+    }
 }
 
 impl ViewRegistrar<AnonymousViewContext> {
@@ -460,6 +501,19 @@ impl ViewRegistrar<AnonymousViewContext> {
     {
         register_anonymous_view::<A, I, T>(view)
     }
+
+    #[cfg(feature = "test-utils")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn register_for_tests<'a, A, I, T, V>(view: V)
+    where
+        A: Args<'a>,
+        T: ViewReturn,
+        I: FnInfo<Invoke = AnonymousFn>,
+        V: AnonymousView<'a, A, T>,
+    {
+        register_anonymous_view_for_tests::<A, I, T>(view)
+    }
 }
 
 /// Assert that a reducer type-checks with a given type.
@@ -468,6 +522,25 @@ where
     Row: SpacetimeType + Serialize + Deserialize<'de>,
 {
     core::mem::forget(_x);
+}
+
+/// Resolve an outbox accessor to its registered table source name.
+pub const fn on_result_outbox<T, Tbl>(_table: fn(&crate::Local) -> T) -> &'static str
+where
+    T: core::ops::Deref<Target = crate::table::OutboxTable<Tbl>>,
+    Tbl: crate::Table,
+{
+    Tbl::TABLE_NAME
+}
+
+/// Assert that an `on_result` reducer accepts the outbox row and delivery result.
+pub fn on_result_typecheck<T, Tbl, F, Ret>(_f: F, _table: fn(&crate::Local) -> T)
+where
+    T: core::ops::Deref<Target = crate::table::OutboxTable<Tbl>>,
+    Tbl: crate::Table,
+    F: Fn(&ReducerContext, Tbl::Row, Result<(), String>) -> Ret,
+    Ret: IntoReducerResult,
+{
 }
 
 /// Tacit marker argument to [`ExportFunctionForScheduledTable`] for reducers.
@@ -548,6 +621,9 @@ impl<T: SpacetimeType> TableColumn for T {}
 /// Assert that the primary_key column of a scheduled table is a u64.
 pub const fn assert_scheduled_table_primary_key<T: ScheduledTablePrimaryKey>() {}
 
+/// Assert that the primary_key column of an outbox table is a u64.
+pub const fn assert_outbox_table_primary_key<T: OutboxTablePrimaryKey>() {}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -558,6 +634,13 @@ mod sealed {
 pub trait ScheduledTablePrimaryKey: sealed::Sealed {}
 impl sealed::Sealed for u64 {}
 impl ScheduledTablePrimaryKey for u64 {}
+
+#[diagnostic::on_unimplemented(
+    message = "outbox table primary key must be a `u64`",
+    label = "should be `u64`, not `{Self}`"
+)]
+pub trait OutboxTablePrimaryKey: sealed::Sealed {}
+impl OutboxTablePrimaryKey for u64 {}
 
 /// Used in the last type parameter of `Reducer` to indicate that the
 /// context argument *should* be passed to the reducer logic.
@@ -742,43 +825,57 @@ pub fn register_reftype<T: SpacetimeType>() {
 
 /// Registers a describer for the `TableType` `T`.
 pub fn register_table<T: Table>() {
-    register_describer(|module| {
-        let product_type_ref = *T::Row::make_type(&mut module.inner).as_ref().unwrap();
-        if let Some(schedule) = T::SCHEDULE {
-            module.inner.add_schedule(
-                T::TABLE_NAME,
-                schedule.scheduled_at_column,
-                schedule.reducer_or_procedure_name,
-            );
-        }
+    register_describer(|module| add_table_to_module::<T>(&mut module.inner))
+}
 
-        let mut table = module
-            .inner
-            .build_table(T::TABLE_NAME, product_type_ref)
-            .with_type(TableType::User)
-            .with_access(T::TABLE_ACCESS)
-            .with_event(T::IS_EVENT);
+fn add_table_to_module<T: Table>(module: &mut RawModuleDefV10Builder) {
+    let product_type_ref = *T::Row::make_type(module).as_ref().unwrap();
+    module.add_table_cache_policy(T::TABLE_NAME, T::CACHE_POLICY);
+    if let Some(schedule) = T::SCHEDULE {
+        module.add_schedule(
+            T::TABLE_NAME,
+            schedule.scheduled_at_column,
+            schedule.reducer_or_procedure_name,
+        );
+    }
 
-        for &col in T::UNIQUE_COLUMNS {
-            table = table.with_unique_constraint(col);
-        }
-        for index in T::INDEXES {
-            table = table.with_index(index.algo.into(), index.source_name, index.accessor_name);
-        }
-        if let Some(primary_key) = T::PRIMARY_KEY {
-            table = table.with_primary_key(primary_key);
-        }
-        for &col in T::SEQUENCES {
-            table = table.with_column_sequence(col);
-        }
-        for col in T::get_default_col_values().iter_mut() {
-            table = table.with_default_column_value(col.col_id, col.value.clone())
-        }
+    let mut table = module
+        .build_table(T::TABLE_NAME, product_type_ref)
+        .with_type(TableType::User)
+        .with_access(T::TABLE_ACCESS)
+        .with_event(T::IS_EVENT);
 
-        table.finish();
+    for &col in T::UNIQUE_COLUMNS {
+        table = table.with_unique_constraint(col);
+    }
+    for index in T::INDEXES {
+        table = table.with_index(index.algo.into(), index.source_name, index.accessor_name);
+    }
+    if let Some(primary_key) = T::PRIMARY_KEY {
+        table = table.with_primary_key(primary_key);
+    }
+    for &col in T::SEQUENCES {
+        table = table.with_column_sequence(col);
+    }
+    for col in T::get_default_col_values().iter_mut() {
+        table = table.with_default_column_value(col.col_id, col.value.clone())
+    }
 
-        module.inner.add_explicit_names(T::explicit_names());
-    })
+    table.finish();
+
+    if let Some(outbox) = T::OUTBOX {
+        module.add_outbox(
+            T::TABLE_NAME,
+            outbox.remote_reducer_name,
+            outbox.target_column,
+            outbox.arg_columns.iter().copied().map(Into::into),
+            None::<&str>,
+            spacetimedb_lib::Hash::from_hex(outbox.signature_hash)
+                .expect("generated outbox signature hash must be valid hex"),
+        );
+    }
+
+    module.add_explicit_names(T::explicit_names());
 }
 
 impl From<IndexAlgo<'_>> for RawIndexAlgorithm {
@@ -804,7 +901,25 @@ pub fn register_reducer<'a, A: Args<'a>, I: FnInfo<Invoke = ReducerFn>>(_: impl 
         } else {
             module.inner.add_reducer(I::NAME, params);
         }
-        module.reducers.push(I::INVOKE);
+        if let Some(outbox_table) = I::ON_RESULT_OUTBOX {
+            module.on_result_reducers.push((outbox_table, I::NAME));
+        }
+        module.functions.reducers.push(I::INVOKE);
+
+        module.inner.add_explicit_names(I::explicit_names());
+    })
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn register_reducer_for_tests<'a, A: Args<'a>, I: FnInfo<Invoke = ReducerFn>>(_: impl Reducer<'a, A>) {
+    register_describer(|module| {
+        let params = A::schema::<I>(&mut module.inner);
+        if let Some(lifecycle) = I::LIFECYCLE {
+            module.inner.add_lifecycle_reducer(lifecycle, I::NAME, params);
+        } else {
+            module.inner.add_reducer(I::NAME, params);
+        }
 
         module.inner.add_explicit_names(I::explicit_names());
     })
@@ -820,7 +935,24 @@ where
         let params = A::schema::<I>(&mut module.inner);
         let ret_ty = <Ret as SpacetimeType>::make_type(&mut module.inner);
         module.inner.add_procedure(I::NAME, params, ret_ty);
-        module.procedures.push(I::INVOKE);
+        module.functions.procedures.push(I::INVOKE);
+
+        module.inner.add_explicit_names(I::explicit_names());
+    })
+}
+
+#[cfg(all(feature = "test-utils", feature = "unstable"))]
+#[doc(hidden)]
+pub fn register_procedure_for_tests<'a, A, Ret, I>(_: impl Procedure<'a, A, Ret>)
+where
+    A: Args<'a>,
+    Ret: SpacetimeType + Serialize,
+    I: FnInfo<Invoke = ProcedureFn>,
+{
+    register_describer(|module| {
+        let params = A::schema::<I>(&mut module.inner);
+        let ret_ty = <Ret as SpacetimeType>::make_type(&mut module.inner);
+        module.inner.add_procedure(I::NAME, params, ret_ty);
 
         module.inner.add_explicit_names(I::explicit_names());
     })
@@ -838,13 +970,32 @@ where
         let return_type = I::return_type(&mut module.inner).unwrap();
         module
             .inner
-            .add_view(I::NAME, module.views.len(), true, false, params, return_type);
+            .add_view(I::NAME, module.functions.views.len(), true, false, params, return_type);
         if !I::VIEW_PRIMARY_KEY_COLUMNS.is_empty() {
             module
                 .inner
                 .add_view_primary_key(I::NAME, I::VIEW_PRIMARY_KEY_COLUMNS.iter().copied());
         }
-        module.views.push(I::INVOKE);
+        module.functions.views.push(I::INVOKE);
+
+        module.inner.add_explicit_names(I::explicit_names());
+    })
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn register_view_for_tests<'a, A, I, T>(_: impl View<'a, A, T>)
+where
+    A: Args<'a>,
+    I: FnInfo<Invoke = ViewFn>,
+    T: ViewReturn,
+{
+    register_describer(|module| {
+        let params = A::schema::<I>(&mut module.inner);
+        let return_type = I::return_type(&mut module.inner).unwrap();
+        module
+            .inner
+            .add_view(I::NAME, module.functions.views.len(), true, false, params, return_type);
 
         module.inner.add_explicit_names(I::explicit_names());
     })
@@ -854,7 +1005,7 @@ where
 pub fn register_http_handler(name: &'static str, handler: HttpHandlerFn) {
     register_describer(move |module| {
         module.inner.add_http_handler(name);
-        module.http_handlers.push(handler);
+        module.functions.http_handlers.push(handler);
     })
 }
 
@@ -880,18 +1031,88 @@ where
     register_describer(|module| {
         let params = A::schema::<I>(&mut module.inner);
         let return_type = I::return_type(&mut module.inner).unwrap();
-        module
-            .inner
-            .add_view(I::NAME, module.views_anon.len(), true, true, params, return_type);
+        module.inner.add_view(
+            I::NAME,
+            module.functions.views_anon.len(),
+            true,
+            true,
+            params,
+            return_type,
+        );
         if !I::VIEW_PRIMARY_KEY_COLUMNS.is_empty() {
             module
                 .inner
                 .add_view_primary_key(I::NAME, I::VIEW_PRIMARY_KEY_COLUMNS.iter().copied());
         }
-        module.views_anon.push(I::INVOKE);
+        module.functions.views_anon.push(I::INVOKE);
 
         module.inner.add_explicit_names(I::explicit_names());
     })
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn register_anonymous_view_for_tests<'a, A, I, T>(_: impl AnonymousView<'a, A, T>)
+where
+    A: Args<'a>,
+    I: FnInfo<Invoke = AnonymousFn>,
+    T: ViewReturn,
+{
+    register_describer(|module| {
+        let params = A::schema::<I>(&mut module.inner);
+        let return_type = I::return_type(&mut module.inner).unwrap();
+        module.inner.add_view(
+            I::NAME,
+            module.functions.views_anon.len(),
+            true,
+            true,
+            params,
+            return_type,
+        );
+
+        module.inner.add_explicit_names(I::explicit_names());
+    })
+}
+
+pub trait MigrationModule {
+    const HASH: Hash;
+    fn invoke(db: crate::Local) -> ReducerResult;
+    fn describe_tables(migration: &mut MigrationBuilder);
+}
+
+pub struct MigrationBuilder {
+    inner: RawModuleDefV10Builder,
+}
+
+impl MigrationBuilder {
+    pub fn add_table<T: Table>(&mut self) {
+        add_table_to_module::<T>(&mut self.inner)
+    }
+}
+
+pub fn register_migration<T: MigrationModule>() {
+    register_describer(|module| {
+        let mut migration = MigrationBuilder {
+            inner: Default::default(),
+        };
+        T::describe_tables(&mut migration);
+        module.inner.add_migration(RawMigrationDefV10 {
+            schema_hash: T::HASH,
+            name: ["migration_", &T::HASH.to_hex()].concat().into(),
+            dropped: migration.inner.finish(),
+        });
+        module.functions.migrations.push(T::invoke);
+    });
+}
+
+pub fn invoke_migration<T, F, R>(f: F, db: crate::Local, dropped: T) -> ReducerResult
+where
+    T: MigrationModule,
+    F: Fn(&MigrationContext<T>) -> R,
+    R: IntoReducerResult,
+{
+    let ctx = MigrationContext { db, dropped };
+    f(&ctx).into_result()
 }
 
 /// Registers a row-level security policy.
@@ -917,11 +1138,99 @@ pub fn register_case_conversion_policy(policy: CaseConversionPolicy) {
     })
 }
 
+/// Implementation support for `#[env]` and `#[derive(EnvironmentValue)]`.
+///
+/// The compiler resolves aliases before selecting metadata and accessors. Custom
+/// implementations must keep their declared constraint and decoding in agreement.
+/// The host independently validates every published string against that constraint.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "environment fields must be `String`, an enum deriving `EnvironmentValue`, or an `Option` of either"
+)]
+pub trait EnvironmentValue: Sized {
+    const OPTIONAL: bool;
+
+    fn constraint() -> RawEnvVarTypeV10;
+
+    /// Decode a checked host result. Errors must identify only the key, never its value.
+    fn from_environment(value: Option<String>, key: &str) -> Self;
+
+    fn get(environment: &crate::Environment, key: &str) -> Self {
+        Self::from_environment(environment.get(key), key)
+    }
+}
+
+/// Required environment types supported by the optional-value implementation.
+/// Derived enums and `String` implement this; `Option<T>` deliberately does not.
+#[doc(hidden)]
+pub trait RequiredEnvironmentValue: EnvironmentValue {}
+
+impl EnvironmentValue for String {
+    const OPTIONAL: bool = false;
+
+    fn constraint() -> RawEnvVarTypeV10 {
+        RawEnvVarTypeV10::String
+    }
+
+    fn from_environment(value: Option<String>, key: &str) -> Self {
+        value.unwrap_or_else(|| panic!("required environment key is missing: {key}"))
+    }
+}
+
+impl RequiredEnvironmentValue for String {}
+
+impl<T: RequiredEnvironmentValue> EnvironmentValue for Option<T> {
+    const OPTIONAL: bool = true;
+
+    fn constraint() -> RawEnvVarTypeV10 {
+        T::constraint()
+    }
+
+    fn from_environment(value: Option<String>, key: &str) -> Self {
+        value.map(|value| T::from_environment(Some(value), key))
+    }
+}
+
+mod string_environment_value_sealed {
+    pub trait Sealed {}
+
+    impl Sealed for String {}
+    impl Sealed for Option<String> {}
+}
+
+/// Legacy field-level string constraints cannot override a typed enum's mapping.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`#[env(values(...))]` requires `String` or `Option<String>`; map enum variants with `#[env(value = \"...\")]` instead"
+)]
+pub trait StringEnvironmentValue: EnvironmentValue + string_environment_value_sealed::Sealed {
+    fn with_constraint(constraint: RawEnvVarTypeV10) -> RawEnvVarTypeV10 {
+        constraint
+    }
+}
+
+impl StringEnvironmentValue for String {}
+impl StringEnvironmentValue for Option<String> {}
+
+/// Register declarative ENV metadata without reading any environment values.
+#[doc(hidden)]
+pub fn register_environment(declarations: fn() -> Vec<RawEnvironmentDeclarationV10>) {
+    register_describer(move |module| {
+        module.inner.add_environment(declarations());
+    });
+}
+
 /// A builder for a module.
 #[derive(Default)]
 pub struct ModuleBuilder {
     /// The module definition.
     inner: RawModuleDefV10Builder,
+    functions: ModuleFunctions,
+    on_result_reducers: Vec<(&'static str, &'static str)>,
+}
+
+#[derive(Default)]
+struct ModuleFunctions {
     /// The reducers of the module.
     reducers: Vec<ReducerFn>,
     /// The procedures of the module.
@@ -933,31 +1242,50 @@ pub struct ModuleBuilder {
     views: Vec<ViewFn>,
     /// The anonymous views of the module.
     views_anon: Vec<AnonymousFn>,
+    /// The migrations of the module.
+    migrations: Vec<MigrationFn>,
 }
 
 // Not actually a mutex; because WASM is single-threaded this basically just turns into a refcell.
 static DESCRIBERS: Mutex<Vec<Box<dyn DescriberFn>>> = Mutex::new(Vec::new());
 
+static FUNCTIONS: OnceLock<ModuleFunctions> = OnceLock::new();
+
 /// A reducer function takes in `(ReducerContext, Args)`
 /// and returns a result with a possible error message.
 pub type ReducerFn = fn(&ReducerContext, &[u8]) -> ReducerResult;
-static REDUCERS: OnceLock<Vec<ReducerFn>> = OnceLock::new();
 
 pub type ProcedureFn = fn(&mut ProcedureContext, &[u8]) -> ProcedureResult;
-static PROCEDURES: OnceLock<Vec<ProcedureFn>> = OnceLock::new();
 
 #[cfg(feature = "unstable")]
 pub type HttpHandlerFn = fn(&mut HandlerContext, crate::http::Request) -> crate::http::Response;
-#[cfg(feature = "unstable")]
-static HTTP_HANDLERS: OnceLock<Vec<HttpHandlerFn>> = OnceLock::new();
 
 /// A view function takes in `(ViewContext, Args)` and returns a Vec of bytes.
 pub type ViewFn = fn(ViewContext, &[u8]) -> Vec<u8>;
-static VIEWS: OnceLock<Vec<ViewFn>> = OnceLock::new();
 
 /// An anonymous view function takes in `(AnonymousViewContext, Args)` and returns a Vec of bytes.
 pub type AnonymousFn = fn(AnonymousViewContext, &[u8]) -> Vec<u8>;
-static ANONYMOUS_VIEWS: OnceLock<Vec<AnonymousFn>> = OnceLock::new();
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn module_def_for_tests() -> RawModuleDef {
+    RawModuleDef::V10(describe_module().inner.finish())
+}
+
+fn describe_module() -> ModuleBuilder {
+    let mut module = ModuleBuilder::default();
+    for describer in &mut *DESCRIBERS.lock().unwrap() {
+        describer(&mut module)
+    }
+
+    // Tables and reducers can register in either order, so link callbacks last.
+    for (outbox_table, reducer) in module.on_result_reducers.drain(..) {
+        module.inner.set_outbox_on_result(outbox_table, reducer);
+    }
+    module
+}
+
+pub type MigrationFn = fn(db: crate::Local) -> Result<(), Box<str>>;
 
 /// Called by the host when the module is initialized
 /// to describe the module into a serialized form that is returned.
@@ -976,24 +1304,19 @@ static ANONYMOUS_VIEWS: OnceLock<Vec<AnonymousFn>> = OnceLock::new();
 /// After initialization, the module cannot alter the schema.
 #[unsafe(no_mangle)]
 extern "C" fn __describe_module__(description: BytesSink) {
-    // Collect the `module`.
-    let mut module = ModuleBuilder::default();
-    for describer in &mut *DESCRIBERS.lock().unwrap() {
-        describer(&mut module)
-    }
+    let module = describe_module();
 
     // Serialize the module to bsatn.
-    let module_def = module.inner.finish();
-    let module_def = RawModuleDef::V10(module_def);
+    let ModuleBuilder {
+        inner,
+        functions,
+        on_result_reducers: _,
+    } = module;
+    let module_def = RawModuleDef::V10(inner.finish());
     let bytes = bsatn::to_vec(&module_def).expect("unable to serialize typespace");
 
     // Write the sets of reducers, procedures and views.
-    REDUCERS.set(module.reducers).ok().unwrap();
-    PROCEDURES.set(module.procedures).ok().unwrap();
-    #[cfg(feature = "unstable")]
-    HTTP_HANDLERS.set(module.http_handlers).ok().unwrap();
-    VIEWS.set(module.views).ok().unwrap();
-    ANONYMOUS_VIEWS.set(module.views_anon).ok().unwrap();
+    FUNCTIONS.set(functions).ok().unwrap();
 
     // Write the bsatn data into the sink.
     write_to_sink(description, &bytes);
@@ -1053,10 +1376,10 @@ extern "C" fn __call_reducer__(
 
     // Assemble the `ReducerContext`.
     let timestamp = Timestamp::from_micros_since_unix_epoch(timestamp as i64);
-    let ctx = ReducerContext::new(crate::Local {}, sender, conn_id, timestamp);
+    let ctx = ReducerContext::new(crate::Local::__host(), sender, conn_id, timestamp);
 
     // Fetch reducer function.
-    let reducers = REDUCERS.get().unwrap();
+    let reducers = &FUNCTIONS.get().unwrap().reducers;
     // Dispatch to it with the arguments read.
     let res = with_read_args(args, |args| reducers[id](&ctx, args));
     // Convert any error message to an error code and writes to the `error` sink.
@@ -1152,7 +1475,7 @@ extern "C" fn __call_procedure__(
     let mut ctx = ProcedureContext::new(sender, conn_id, timestamp);
 
     // Grab the list of procedures, which is populated by the preinit functions.
-    let procedures = PROCEDURES.get().unwrap();
+    let procedures = &FUNCTIONS.get().unwrap().procedures;
 
     // Deserialize the args and pass them to the actual procedure.
     let res = with_read_args(args, |args| procedures[id](&mut ctx, args));
@@ -1166,6 +1489,9 @@ extern "C" fn __call_procedure__(
 
 /// Called by the host to execute the HTTP handler identified by `id`
 /// in response to the HTTP request `(request, request_body)`.
+///
+/// The `sender_{0-3}` are the pieces of the random `[u8; 32]` `Identity`
+/// that the host created for this request, and `sender_jwt` holds the payload of its JWT.
 ///
 /// The `timestamp` will be the time as of the handler's invocation,
 /// encoded appropriately for conversion to a `spacetimedb_lib::Timestamp`,
@@ -1187,16 +1513,25 @@ extern "C" fn __call_procedure__(
 #[unsafe(no_mangle)]
 extern "C" fn __call_http_handler__(
     id: usize,
+    sender_0: u64,
+    sender_1: u64,
+    sender_2: u64,
+    sender_3: u64,
+    sender_jwt: BytesSource,
     timestamp: u64,
     request: BytesSource,
     request_body: BytesSource,
     response_sink: BytesSink,
     response_body_sink: BytesSink,
 ) -> i16 {
+    let sender = reconstruct_sender_identity(sender_0, sender_1, sender_2, sender_3);
+    // Read the JWT now, since the host reuses the ids of bytes sources in later calls.
+    let sender_jwt = read_jwt(sender_jwt);
+    let sender_auth = crate::AuthCtx::for_sender(sender, move || sender_jwt);
     let timestamp = Timestamp::from_micros_since_unix_epoch(timestamp as i64);
-    let mut ctx = HandlerContext::new(timestamp);
+    let mut ctx = HandlerContext::new(sender, sender_auth, timestamp);
 
-    let handlers = HTTP_HANDLERS.get().unwrap();
+    let handlers = &FUNCTIONS.get().unwrap().http_handlers;
     let request = read_bytes_source_as::<spacetimedb_lib::http::Request>(request);
     // TODO(streaming-http): stop reading the full request body into guest memory once handlers
     // can consume the body incrementally from the host-provided byte source.
@@ -1237,7 +1572,7 @@ extern "C" fn __call_http_handler__(
 /// The previous abi, which we still support, is identified by a return code of 0.
 #[unsafe(no_mangle)]
 extern "C" fn __call_view_anon__(id: usize, args: BytesSource, sink: BytesSink) -> i16 {
-    let views = ANONYMOUS_VIEWS.get().unwrap();
+    let views = &FUNCTIONS.get().unwrap().views_anon;
     write_to_sink(
         sink,
         &with_read_args(args, |args| views[id](AnonymousViewContext::default(), args)),
@@ -1278,13 +1613,20 @@ extern "C" fn __call_view__(
     let sender: [u8; 32] = bytemuck::must_cast(sender);
     let sender = Identity::from_byte_array(sender); // The LITTLE-ENDIAN constructor.
 
-    let views = VIEWS.get().unwrap();
+    let views = &FUNCTIONS.get().unwrap().views;
 
     write_to_sink(
         sink,
         &with_read_args(args, |args| views[id](ViewContext::new(sender), args)),
     );
     2
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn __call_migration__(id: usize, _args: BytesSource, sink: BytesSink) -> i16 {
+    let migrations = &FUNCTIONS.get().unwrap().migrations;
+    let res = migrations[id](crate::Local::__host());
+    convert_err_to_errno(res, sink)
 }
 
 /// Run `logic` with `args` read from the host into a `&[u8]`.
@@ -1310,13 +1652,24 @@ const NO_SUCH_BYTES: u16 = errno::NO_SUCH_BYTES.get();
 
 /// Look up the jwt associated with `connection_id`.
 pub fn get_jwt(connection_id: ConnectionId) -> Option<String> {
+    read_jwt(sys::get_jwt(connection_id.as_le_byte_array())?)
+}
+
+/// Read the jwt that the host wrote to `source`.
+pub(crate) fn read_jwt(source: BytesSource) -> Option<String> {
     let mut buf = IterBuf::take();
-    let source = sys::get_jwt(connection_id.as_le_byte_array())?;
     if source == BytesSource::INVALID {
         return None;
     }
     read_bytes_source_into(source, &mut buf);
     Some(std::str::from_utf8(&buf).unwrap().to_string())
+}
+
+pub(crate) fn env_get(key: &str) -> Option<String> {
+    let source = sys::env_get(key)?;
+    let mut buf = IterBuf::take();
+    read_bytes_source_into(source, &mut buf);
+    Some(String::from_utf8(buf.to_vec()).expect("host environment values are UTF-8"))
 }
 
 /// Read `source` from the host fully into `buf`.
@@ -1401,6 +1754,37 @@ macro_rules! __make_register_reftype {
             extern "C" fn __register_describer() {
                 $crate::rt::register_reftype::<$ty>()
             }
+
+            #[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+            #[used]
+            #[cfg_attr(
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_os = "dragonfly",
+                    target_os = "netbsd",
+                    target_os = "openbsd",
+                ),
+                unsafe(link_section = ".init_array")
+            )]
+            #[cfg_attr(
+                any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "watchos",
+                    target_os = "visionos",
+                ),
+                unsafe(link_section = "__DATA,__mod_init_func")
+            )]
+            #[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XCU"))]
+            static _STDB_TEST_UTILS_INIT: unsafe extern "C" fn() = {
+                unsafe extern "C" fn __stdb_test_utils_register() {
+                    $crate::rt::register_reftype::<$ty>()
+                }
+                __stdb_test_utils_register
+            };
         };
     };
 }
@@ -1421,7 +1805,7 @@ pub fn volatile_nonatomic_schedule_immediate<'de, A: Args<'de>, R: Reducer<'de, 
 ///
 /// Panics if the bytes from `source` fail to deserialize as `T`.
 /// The type name of `T` will be included in the panic message.
-#[cfg_attr(not(feature = "unstable"), allow(unused))]
+#[cfg(any(target_arch = "wasm32", feature = "unstable"))]
 pub(crate) fn read_bytes_source_as<T: DeserializeOwned + 'static>(source: BytesSource) -> T {
     let mut buf = IterBuf::take();
     read_bytes_source_into(source, &mut buf);

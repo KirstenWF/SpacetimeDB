@@ -2,8 +2,10 @@ namespace SpacetimeDB.Internal;
 
 using System;
 using System.IO;
-using System.Text;
 using SpacetimeDB.BSATN;
+#if !NET10_0_OR_GREATER || SPACETIMEDB_WASM_RUNTIME
+using System.Text;
+#endif
 
 /// <summary>
 /// Represents a procedure that can be registered and invoked by the module runtime.
@@ -14,11 +16,6 @@ public interface IProcedure
     /// Creates a procedure definition for registration with the module system.
     /// </summary>
     RawProcedureDefV10 MakeProcedureDef(ITypeRegistrar registrar);
-
-    /// <summary>
-    /// Invokes the procedure with the given arguments and context.
-    /// </summary>
-    byte[] Invoke(BinaryReader reader, IProcedureContext ctx);
 }
 
 /// <summary>
@@ -27,13 +24,18 @@ public interface IProcedure
 public interface IProcedureContext
 {
     /// <summary>
-    /// Gets the identity of the current procedure caller.
+    /// Gets the identity of this database.
     /// </summary>
-    /// <returns>The identity of the caller.</returns>
+    /// <returns>The identity of this database.</returns>
     public static Identity GetIdentity()
     {
-        FFI.identity(out var identity);
-        return identity;
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        throw new NotSupportedException(
+            "Static procedure identity lookup is unavailable in managed module tests. Use the fixture's DatabaseIdentity or the context's Sender."
+        );
+#else
+        return IReducerContext.GetDatabaseIdentity();
+#endif
     }
 }
 
@@ -56,6 +58,11 @@ public static class ProcedureExtensions
     /// </summary>
     public static void VolatileNonatomicScheduleImmediate(string name, MemoryStream args)
     {
+#if NET10_0_OR_GREATER && !SPACETIMEDB_WASM_RUNTIME
+        throw new NotSupportedException(
+            "VolatileNonatomicScheduleImmediate is unavailable in managed module tests. Call the function directly."
+        );
+#else
         var name_bytes = Encoding.UTF8.GetBytes(name);
         var args_bytes = args.ToArray();
 
@@ -63,9 +70,9 @@ public static class ProcedureExtensions
         {
             FFI.volatile_nonatomic_schedule_immediate(
                 name_bytes,
-                (uint)name_bytes.Length,
+                name_bytes.Length,
                 args_bytes,
-                (uint)args_bytes.Length
+                args_bytes.Length
             );
         }
         catch (Exception ex)
@@ -73,5 +80,6 @@ public static class ProcedureExtensions
             Log.Error($"Failed to schedule procedure {name}: {ex}");
             throw;
         }
+#endif
     }
 }

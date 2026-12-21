@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace SpacetimeDB
 {
@@ -174,6 +175,17 @@ namespace SpacetimeDB
             }
         }
 
+        /// <summary>
+        /// Stop tracking an outstanding request that can no longer receive a response.
+        /// </summary>
+        internal bool RemoveRequestAwaitingResponse(uint requestId)
+        {
+            lock (this)
+            {
+                return _requests.Remove(requestId);
+            }
+        }
+
         internal void InsertRequest(TimeSpan duration, string metadata)
         {
             lock (this)
@@ -246,6 +258,17 @@ namespace SpacetimeDB
         /// </summary>
         /// <returns></returns>
         public int GetRequestsAwaitingResponse() => _requests.Count;
+
+        /// <summary>
+        /// Clear outstanding tracked requests that can no longer receive responses.
+        /// </summary>
+        internal void ClearRequestsAwaitingResponse()
+        {
+            lock (this)
+            {
+                _requests.Clear();
+            }
+        }
     }
 
     public class Stats
@@ -314,5 +337,43 @@ namespace SpacetimeDB
         /// Includes: apply time (on main thread).
         /// </summary>
         public readonly NetworkRequestTracker ApplyMessageTracker = new();
+
+        /// <summary>
+        /// A fresh snapshot of the network statistics, measured by pinging the server,
+        /// or null before the first Pong arrives, and after the connection closes or is lost.
+        /// With periodic pinging disabled by <c>WithPingInterval(TimeSpan.Zero)</c>,
+        /// it stays null until a <c>DbConnection.Ping()</c> is answered.
+        ///
+        /// Pings are measured here, and are kept out of the request trackers above.
+        /// </summary>
+        public NetworkStats? Network
+        {
+            get
+            {
+                lock (NetworkTracker)
+                {
+                    return NetworkTracker.Snapshot(NetworkStatsTracker.Micros(Stopwatch.GetTimestamp()));
+                }
+            }
+        }
+
+        /// <summary>
+        /// The state behind <see cref="Network"/>. Pongs are recorded on the parse thread,
+        /// so every access must lock on it.
+        /// </summary>
+        internal readonly NetworkStatsTracker NetworkTracker = new();
+
+        /// <summary>
+        /// Clear all outstanding tracked requests that can no longer receive responses.
+        /// </summary>
+        internal void ClearRequestsAwaitingResponse()
+        {
+            ReducerRequestTracker.ClearRequestsAwaitingResponse();
+            ProcedureRequestTracker.ClearRequestsAwaitingResponse();
+            SubscriptionRequestTracker.ClearRequestsAwaitingResponse();
+            OneOffRequestTracker.ClearRequestsAwaitingResponse();
+            ParseMessageQueueTracker.ClearRequestsAwaitingResponse();
+            ApplyMessageQueueTracker.ClearRequestsAwaitingResponse();
+        }
     }
 }

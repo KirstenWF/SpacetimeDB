@@ -5,24 +5,22 @@ use criterion::measurement::{Measurement, WallTime};
 use criterion::{
     black_box, criterion_group, criterion_main, Bencher, BenchmarkGroup, BenchmarkId, Criterion, Throughput,
 };
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
 use spacetimedb_lib::db::raw_def::v9::RawIndexAlgorithm;
 use spacetimedb_lib::db::raw_def::v9::RawModuleDefV9Builder;
 use spacetimedb_primitives::{ColList, IndexId, TableId};
-use spacetimedb_sats::layout::{row_size_for_bytes, row_size_for_type, Size};
+use spacetimedb_sats::layout::row_size_for_type;
 use spacetimedb_sats::raw_identifier::RawIdentifier;
 use spacetimedb_sats::{AlgebraicType, AlgebraicValue, ProductType, ProductValue};
 use spacetimedb_schema::def::BTreeAlgorithm;
 use spacetimedb_schema::def::ModuleDef;
 use spacetimedb_schema::schema::TableSchema;
 use spacetimedb_schema::table_name::TableName;
-use spacetimedb_table::blob_store::NullBlobStore;
-use spacetimedb_table::indexes::{Byte, Bytes, PageOffset, RowPointer, SquashedOffset, PAGE_DATA_SIZE};
+use spacetimedb_table::indexes::{Byte, Bytes, PageOffset, RowPointer, SquashedOffset};
 use spacetimedb_table::page_pool::PagePool;
 use spacetimedb_table::pages::Pages;
 use spacetimedb_table::row_type_visitor::{row_type_visitor, VarLenVisitorProgram};
 use spacetimedb_table::table::Table;
+use spacetimedb_table::tiered::{BlobSet, EvictionPolicy, PageManager};
 use spacetimedb_table::var_len::{NullVarLenVisitor, VarLenGranule, VarLenMembers, VarLenRef};
 
 fn time<R>(acc: &mut Duration, body: impl FnOnce() -> R) -> R {
@@ -176,74 +174,7 @@ fn var_len_rows_per_page(data_size_in_bytes: usize) -> usize {
     PageOffset::PAGE_END.idx() / var_object_size
 }
 
-fn reserve_empty_page(c: &mut Criterion) {
-    const RESERVE_SIZE: Size = row_size_for_bytes(8);
-
-    let mut group = c.benchmark_group("reserve_empty_page");
-    group.throughput(Throughput::Bytes(PAGE_DATA_SIZE as _));
-    group.bench_function("leave_uninit", |b| {
-        let pool = PagePool::new_for_test();
-        let mut pages = Pages::default();
-        b.iter(|| {
-            let _ = black_box(pages.reserve_empty_page(&pool, RESERVE_SIZE));
-        });
-    });
-
-    let fill_with_zeros = |_, _, pages: &mut Pages| {
-        let pool = PagePool::new_for_test();
-        let page = pages.reserve_empty_page(&pool, RESERVE_SIZE).unwrap();
-        let page = pages.get_page_mut(page);
-        unsafe { page.zero_data() };
-    };
-    group.bench_function("fill_with_zeros", |b| {
-        iter_time_with(b, &mut Pages::default(), |_, _| (), fill_with_zeros)
-    });
-}
-
-fn insert_one_page_worth_fixed_len<R: FixedLenRow>(
-    pool: &PagePool,
-    pages: &mut Pages,
-    visitor: &impl VarLenMembers,
-    val: &R,
-) {
-    let size = row_size_for_type::<R>();
-    for _ in 0..rows_per_page::<R>() {
-        let _ = black_box(unsafe {
-            black_box(&mut *pages).insert_row(pool, visitor, size, val.as_bytes(), &[], &mut NullBlobStore)
-        });
-    }
-}
-
 type Group<'a, 'b> = &'a mut BenchmarkGroup<'b, WallTime>;
-
-// time to insert a whole bunch of rows
-fn insert_one_page_fixed_len(c: &mut Criterion) {
-    fn bench_insert_one_page_fixed_len<R: FixedLenRow>(group: Group<'_, '_>, visitor: &impl VarLenMembers, name: &str) {
-        group.throughput(Throughput::Bytes(
-            rows_per_page::<R>() as u64 * mem::size_of::<R>() as u64,
-        ));
-        group.bench_function(name, |b| {
-            let pool = PagePool::new_for_test();
-            let mut pages = Pages::default();
-            // `0xa5` is the alternating bit pattern, which makes incorrect accesses obvious.
-            insert_one_page_worth_fixed_len(&pool, &mut pages, visitor, &R::from_u64(0xa5a5a5a5_a5a5a5a5));
-            let pre = |_, pages: &mut Pages| pages.clear();
-            iter_time_with(b, &mut pages, pre, |_, _, pages| {
-                insert_one_page_worth_fixed_len(&pool, pages, visitor, &R::from_u64(0xdeadbeef_0badbeef))
-            });
-        });
-    }
-
-    let mut group = c.benchmark_group("insert_one_page_fixed_len");
-    bench_insert_one_page_fixed_len::<u64>(&mut group, &NullVarLenVisitor, "u64/NullVarLenVisitor");
-    bench_insert_one_page_fixed_len::<u64>(&mut group, &u64::var_len_visitor(), "u64/VarLenVisitorProgram");
-
-    bench_insert_one_page_fixed_len::<U32x8>(&mut group, &NullVarLenVisitor, "U32x8/NullVarLenVisitor");
-    bench_insert_one_page_fixed_len::<U32x8>(&mut group, &U32x8::var_len_visitor(), "U32x8/VarLenVisitorProgram");
-
-    bench_insert_one_page_fixed_len::<U32x64>(&mut group, &NullVarLenVisitor, "U32x64/NullVarLenVisitor");
-    bench_insert_one_page_fixed_len::<U32x64>(&mut group, &U32x64::var_len_visitor(), "U32x64/VarLenVisitorProgram");
-}
 
 fn fill_page_with_fixed_len_collect_row_pointers<R: FixedLenRow>(
     pool: &PagePool,
@@ -260,7 +191,7 @@ fn fill_page_with_fixed_len_collect_row_pointers<R: FixedLenRow>(
                 row_size_for_type::<R>(),
                 val.as_bytes(),
                 &[],
-                &mut NullBlobStore,
+                &mut BlobSet::new_for_test(),
             )
         }
         .unwrap();
@@ -268,45 +199,6 @@ fn fill_page_with_fixed_len_collect_row_pointers<R: FixedLenRow>(
         ptrs.push(ptr);
     }
     ptrs
-}
-
-// insert a whole bunch of rows, then time to delete them all
-fn delete_one_page_fixed_len(c: &mut Criterion) {
-    fn bench_delete_one_page_fixed_len<R: FixedLenRow>(group: Group<'_, '_>, visitor: &impl VarLenMembers, name: &str) {
-        let rows_per_page = rows_per_page::<R>();
-
-        group.throughput(Throughput::Bytes(rows_per_page as u64 * mem::size_of::<R>() as u64));
-
-        group.bench_function(name, |b| {
-            let pre = |i, (pages, pool): &mut _| {
-                let val = R::from_u64(i);
-                fill_page_with_fixed_len_collect_row_pointers::<R>(pool, pages, visitor, &val)
-            };
-            iter_time_with(
-                b,
-                &mut (Pages::default(), PagePool::new_for_test()),
-                pre,
-                |ptrs, _, (pages, _)| {
-                    for ptr in ptrs {
-                        unsafe {
-                            pages.delete_row(visitor, row_size_for_type::<R>(), black_box(ptr), &mut NullBlobStore)
-                        };
-                    }
-                },
-            );
-        });
-    }
-
-    let mut group = c.benchmark_group("delete_one_page_fixed_len");
-
-    bench_delete_one_page_fixed_len::<u64>(&mut group, &NullVarLenVisitor, "u64/NullVarLenVisitor");
-    bench_delete_one_page_fixed_len::<u64>(&mut group, &u64::var_len_visitor(), "u64/VarLenVisitorProgram");
-
-    bench_delete_one_page_fixed_len::<U32x8>(&mut group, &NullVarLenVisitor, "U32x8/NullVarLenVisitor");
-    bench_delete_one_page_fixed_len::<U32x8>(&mut group, &U32x8::var_len_visitor(), "U32x8/VarLenVisitorProgram");
-
-    bench_delete_one_page_fixed_len::<U32x64>(&mut group, &NullVarLenVisitor, "U32x64/NullVarLenVisitor");
-    bench_delete_one_page_fixed_len::<U32x64>(&mut group, &U32x64::var_len_visitor(), "U32x64/VarLenVisitorProgram");
 }
 
 // insert a whole bunch of rows, then time to access them
@@ -349,146 +241,12 @@ fn retrieve_one_page_fixed_len(c: &mut Criterion) {
     bench_retrieve_one_page::<U32x64>(&mut group, &U32x64::var_len_visitor(), "U32x64/VarLenVisitorProgram");
 }
 
-// insert a bunch of rows,
-// delete some fraction of them to create holes in multiple pages,
-// then time to insert into those holes
-fn insert_with_holes_fixed_len(c: &mut Criterion) {
-    fn bench_insert_with_holes<R: FixedLenRow>(c: &mut Criterion, var_len_visitor: &impl VarLenMembers, name: &str) {
-        let mut group = c.benchmark_group(format!("insert_with_holes_fixed_len/{name}"));
-        let val = R::from_u64(0xdeadbeef_0badbeef);
-        for delete_ratio in [0.1f64, 0.25, 0.5, 0.75, 0.9, 1.0] {
-            let num_pages = 16;
-            let total_num_rows = rows_per_page::<R>() * num_pages;
-            let num_to_delete = (total_num_rows as f64 * delete_ratio) as usize;
-
-            let num_to_delete_in_bytes = num_to_delete * mem::size_of::<R>();
-
-            let row_size = row_size_for_type::<R>();
-
-            group.throughput(Throughput::Bytes(num_to_delete_in_bytes as u64));
-
-            group.bench_function(delete_ratio.to_string(), |b| {
-                let pool = PagePool::new_for_test();
-                let mut pages = Pages::default();
-
-                let mut rng = StdRng::seed_from_u64(0xa5a5a5a5_a5a5a5a5);
-
-                for _ in 0..num_pages {
-                    let page = pages.reserve_empty_page(&pool, row_size).unwrap();
-                    let page = pages.get_page_mut(page);
-
-                    unsafe { page.zero_data() };
-                }
-
-                let pre = |_, (pages, pool): &mut (Pages, PagePool)| {
-                    pages.clear();
-                    let mut ptrs_to_delete = Vec::with_capacity(num_to_delete);
-                    for _ in 0..total_num_rows {
-                        let (page_idx, offset) = unsafe {
-                            pages.insert_row(pool, var_len_visitor, row_size, val.as_bytes(), &[], &mut NullBlobStore)
-                        }
-                        .unwrap();
-
-                        if rng.random_bool(delete_ratio) {
-                            ptrs_to_delete.push(RowPointer::new(
-                                false,
-                                page_idx,
-                                offset,
-                                SquashedOffset::COMMITTED_STATE,
-                            ));
-                        }
-                    }
-                    let actual_num_deleted = ptrs_to_delete.len();
-                    for ptr in ptrs_to_delete {
-                        unsafe {
-                            pages.delete_row(var_len_visitor, row_size, ptr, &mut NullBlobStore);
-                        }
-                    }
-                    actual_num_deleted
-                };
-                let body = |actual_num_deleted, _, (pages, pool): &mut (Pages, PagePool)| {
-                    for _ in 0..actual_num_deleted {
-                        let _ = black_box(unsafe {
-                            pages.insert_row(pool, var_len_visitor, row_size, val.as_bytes(), &[], &mut NullBlobStore)
-                        });
-                    }
-                };
-                iter_time_with(b, &mut (pages, pool), pre, body);
-            });
-        }
-    }
-
-    bench_insert_with_holes::<u64>(c, &NullVarLenVisitor, "u64/NullVarLenVisitor");
-    bench_insert_with_holes::<u64>(c, &u64::var_len_visitor(), "u64/VarLenVisitorProgram");
-
-    bench_insert_with_holes::<U32x8>(c, &NullVarLenVisitor, "U32x8/NullVarLenVisitor");
-    bench_insert_with_holes::<U32x8>(c, &U32x8::var_len_visitor(), "U32x8/VarLenVisitorProgram");
-
-    bench_insert_with_holes::<U32x64>(c, &NullVarLenVisitor, "U32x64/NullVarLenVisitor");
-    bench_insert_with_holes::<U32x64>(c, &U32x64::var_len_visitor(), "U32x64/VarLenVisitorProgram");
-}
-
-// insert a whole bunch of rows, then time to copy_filter materialize a view
-
-fn copy_filter_fixed_len(c: &mut Criterion) {
-    fn bench_copy_filter<R: FixedLenRow>(c: &mut Criterion, name: &str) {
-        let mut group = c.benchmark_group(format!("copy_filter_fixed_len/{name}"));
-        let row_size = black_box(row_size_for_type::<R>());
-
-        let val = R::from_u64(0xdeadbeef_0badbeef);
-        for keep_ratio in [0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
-            let visitor = &NullVarLenVisitor;
-            let pool = PagePool::new_for_test();
-            let mut pages = Pages::default();
-
-            let num_pages = 16;
-            let total_num_rows = rows_per_page::<R>() * num_pages;
-
-            for _ in 0..total_num_rows {
-                unsafe { pages.insert_row(&pool, visitor, row_size, val.as_bytes(), &[], &mut NullBlobStore) }.unwrap();
-            }
-
-            let num_to_keep = (total_num_rows as f64 * keep_ratio) as usize;
-            let num_to_keep_bytes = num_to_keep * mem::size_of::<R>();
-
-            group.throughput(Throughput::Bytes(num_to_keep_bytes as u64));
-
-            let mut rng = StdRng::seed_from_u64(0xa5a5a5a5_a5a5a5a5);
-
-            // To avoid advancing RNG in the benchmark,
-            // precompute a big vec of bools, with one bool for each value that we may or may not keep.
-            let keep_seq: Vec<bool> = (0..total_num_rows).map(|_| rng.random_bool(keep_ratio)).collect();
-
-            group.bench_function(keep_ratio.to_string(), |b| {
-                b.iter_with_large_drop(|| unsafe {
-                    let mut keep_iter = keep_seq.iter().copied();
-                    black_box(&pages).copy_filter(visitor, row_size, None::<&mut Box<dyn FnMut(_)>>, |_, _| {
-                        black_box(keep_iter.next().unwrap_or_default())
-                    })
-                });
-            });
-        }
-    }
-
-    bench_copy_filter::<u64>(c, "u64");
-    bench_copy_filter::<U32x8>(c, "U32x8");
-    bench_copy_filter::<U32x64>(c, "U32x64");
-}
-
 // TODO(bench):
 // - Duplicate above benchmarks with var-len rows of various sizes
 //   - In the insert-with-holes benchmark, randomize size of each row to simulate fragmentation.
 // - Extend above benchmarks to go through `Table` with `AlgebraicValue`.
 
-criterion_group!(
-    pages,
-    reserve_empty_page,
-    insert_one_page_fixed_len,
-    delete_one_page_fixed_len,
-    retrieve_one_page_fixed_len,
-    insert_with_holes_fixed_len,
-    copy_filter_fixed_len,
-);
+criterion_group!(pages, retrieve_one_page_fixed_len);
 
 fn schema_from_ty(ty: ProductType, name: &str) -> TableSchema {
     let mut result = TableSchema::from_product_type(ty);
@@ -506,7 +264,12 @@ fn make_table(c: &mut Criterion) {
                 let mut tables = Vec::with_capacity(num_iters as usize);
                 let start = WallTime.start();
                 for schema in schemas {
-                    tables.push(Table::new(schema.into(), SquashedOffset::COMMITTED_STATE));
+                    tables.push(Table::new(
+                        schema.into(),
+                        SquashedOffset::COMMITTED_STATE,
+                        PageManager::new_for_test().into(),
+                        EvictionPolicy::Never,
+                    ));
                 }
                 let elapsed = WallTime.end(start);
                 black_box(tables);
@@ -525,7 +288,12 @@ fn make_table(c: &mut Criterion) {
 fn make_table_for_row_type<R: Row>(name: &str) -> Table {
     let ty = R::row_type_for_schema();
     let schema = schema_from_ty(ty.clone(), name);
-    Table::new(schema.into(), SquashedOffset::COMMITTED_STATE)
+    Table::new(
+        schema.into(),
+        SquashedOffset::COMMITTED_STATE,
+        PageManager::new_for_test().into(),
+        EvictionPolicy::Never,
+    )
 }
 
 fn use_type_throughput<T>(group: &mut BenchmarkGroup<'_, impl Measurement>) {
@@ -538,15 +306,14 @@ fn table_insert_one_row(c: &mut Criterion) {
         let val = black_box(val.to_product());
 
         // Insert before benching to alloc and fault in a page.
-        let pool = PagePool::new_for_test();
-        let mut ctx = (table, NullBlobStore);
-        let ptr = ctx.0.insert(&pool, &mut ctx.1, &val).unwrap().1.pointer();
-        let pre = |_, (table, bs): &mut (Table, NullBlobStore)| {
+        let mut ctx = (table, BlobSet::new_for_test());
+        let ptr = ctx.0.insert(&ctx.1, &val).unwrap().1.pointer();
+        let pre = |_, (table, bs): &mut (Table, BlobSet)| {
             table.delete(bs, ptr, |_| ()).unwrap();
         };
         group.bench_function(name, |b| {
             iter_time_with(b, &mut ctx, pre, |_, _, (table, bs)| {
-                table.insert(&pool, bs, &val).map(|r| r.1.pointer())
+                table.insert(bs, &val).map(|r| r.1.pointer())
             });
         });
     }
@@ -589,10 +356,9 @@ fn table_delete_one_row(c: &mut Criterion) {
         let val = val.to_product();
 
         // Insert before benching to alloc and fault in a page.
-        let mut ctx = (table, NullBlobStore, PagePool::new_for_test());
-        let insert = |_: u64, (table, bs, pool): &mut (Table, NullBlobStore, PagePool)| {
-            table.insert(pool, bs, &val).unwrap().1.pointer()
-        };
+        let mut ctx = (table, BlobSet::new_for_test(), PagePool::new_for_test());
+        let insert =
+            |_: u64, (table, bs, _pool): &mut (Table, BlobSet, PagePool)| table.insert(bs, &val).unwrap().1.pointer();
 
         group.bench_function(name, |b| {
             iter_time_with(b, &mut ctx, insert, |row, _, (table, bs, _)| {
@@ -638,9 +404,8 @@ fn table_extract_one_row(c: &mut Criterion) {
         let mut table = make_table_for_row_type::<R>(name);
         let val = val.to_product();
 
-        let pool = PagePool::new_for_test();
-        let mut blob_store = NullBlobStore;
-        let row = black_box(table.insert(&pool, &mut blob_store, &val).unwrap().1);
+        let blob_store = BlobSet::new_for_test();
+        let row = black_box(table.insert(&blob_store, &val).unwrap().1);
         group.bench_function(name, |b| {
             b.iter_with_large_drop(|| black_box(row.to_product_value()));
         });
@@ -756,14 +521,21 @@ impl IndexedRow for Box<str> {
 
 fn make_table_with_index<R: IndexedRow>(unique: bool) -> (Table, IndexId) {
     let schema = R::make_schema();
-    let mut tbl = Table::new(schema.into(), SquashedOffset::COMMITTED_STATE);
+    let mut tbl = Table::new(
+        schema.into(),
+        SquashedOffset::COMMITTED_STATE,
+        PageManager::new_for_test().into(),
+        EvictionPolicy::Never,
+    );
 
     let cols = R::indexed_columns();
     let index_id = IndexId::SENTINEL;
     let algo = BTreeAlgorithm { columns: cols }.into();
     let idx = tbl.new_index(&algo, unique).unwrap();
     // SAFETY: index was derived from the table.
-    unsafe { tbl.insert_index(&NullBlobStore, index_id, idx) }.unwrap();
+    unsafe { tbl.insert_index(&BlobSet::new_for_test(), index_id, idx) }
+        .unwrap()
+        .unwrap();
 
     (tbl, index_id)
 }
@@ -778,7 +550,7 @@ fn powers<const N: usize>(ps: [u64; N]) -> [u64; N] {
 }
 
 fn insert_num_same<R: IndexedRow>(
-    pool: &PagePool,
+    _pool: &PagePool,
     tbl: &mut Table,
     mut make_row: impl FnMut() -> R,
     num_same: usize,
@@ -789,7 +561,7 @@ fn insert_num_same<R: IndexedRow>(
             if let Some(slot) = row.elements.get_mut(1) {
                 *slot = n.into();
             }
-            tbl.insert(pool, &mut NullBlobStore, &row)
+            tbl.insert(&BlobSet::new_for_test(), &row)
                 .map(|(_, row)| row.pointer())
                 .ok()
         })
@@ -803,7 +575,7 @@ fn clear_all_same<R: IndexedRow>(tbl: &mut Table, index_id: IndexId, val_same: u
     let key = index.key_from_algebraic_value(&key);
     let ptrs = index.seek_point(&key).collect::<Vec<_>>();
     for ptr in ptrs {
-        tbl.delete(&mut NullBlobStore, ptr, |_| ()).unwrap();
+        tbl.delete(&BlobSet::new_for_test(), ptr, |_| ()).unwrap();
     }
 }
 
@@ -850,19 +622,19 @@ fn index_insert(c: &mut Criterion) {
         let pool = PagePool::new_for_test();
         let (tbl, index_id, num_same, _) =
             make_table_with_same_ratio::<R>(&pool, make_row_move, num_rows, same_ratio, false);
-        let mut ctx = (tbl, NullBlobStore, pool);
+        let mut ctx = (tbl, BlobSet::new_for_test(), pool);
 
         group.bench_with_input(
             bench_id_for_index(name, num_rows, same_ratio, num_same, false),
             &num_rows,
             |b, &num_rows| {
-                let pre = |_, (tbl, _, pool): &mut (Table, NullBlobStore, PagePool)| {
+                let pre = |_, (tbl, _, pool): &mut (Table, BlobSet, PagePool)| {
                     clear_all_same::<R>(tbl, index_id, num_rows);
                     insert_num_same(pool, tbl, || make_row(num_rows), num_same - 1);
                     make_row(num_rows).to_product()
                 };
-                iter_time_with(b, &mut ctx, pre, |row, _, (tbl, bs, pool)| {
-                    tbl.insert(pool, bs, &row).map(|r| r.1.pointer())
+                iter_time_with(b, &mut ctx, pre, |row, _, (tbl, bs, _pool)| {
+                    tbl.insert(bs, &row).map(|r| r.1.pointer())
                 });
             },
         );
@@ -911,9 +683,8 @@ fn index_seek(c: &mut Criterion) {
             &num_diff,
             |b, &num_diff| {
                 let col_to_seek = black_box(R::column_value_from_u64(num_diff / 2));
-                let index = black_box(&tbl)
-                    .get_index_by_id_with_table(&NullBlobStore, index_id)
-                    .unwrap();
+                let blobs = BlobSet::new_for_test();
+                let index = black_box(&tbl).get_index_by_id_with_table(&blobs, index_id).unwrap();
                 b.iter_custom(|num_iters| {
                     let mut elapsed = WallTime.zero();
                     for _ in 0..num_iters {
@@ -921,11 +692,13 @@ fn index_seek(c: &mut Criterion) {
                             let mut iter = index.seek_point_via_algebraic_value(&col_to_seek);
                             (iter.next(), iter.next())
                         });
+                        let row = row.transpose().expect("page fault during index seek");
+                        let none = none.transpose().expect("page fault during index seek");
                         assert!(
                             num_same > 1 || none.is_none(),
                             "Found a second row at {:?}: {:?} (first row is {:?})",
                             none,
-                            none.unwrap().to_product_value(),
+                            none.as_ref().unwrap().to_product_value(),
                             row.unwrap().to_product_value(),
                         );
                     }
@@ -984,7 +757,7 @@ fn index_delete(c: &mut Criterion) {
                     insert_num_same(&pool, tbl, || make_row(num_rows), num_same).unwrap()
                 };
                 iter_time_with(b, &mut tbl, pre, |ptr, _, tbl| {
-                    tbl.delete(&mut NullBlobStore, ptr, |_| ())
+                    tbl.delete(&BlobSet::new_for_test(), ptr, |_| ())
                 });
             },
         );

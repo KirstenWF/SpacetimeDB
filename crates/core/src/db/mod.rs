@@ -1,5 +1,11 @@
+pub mod environment;
+
 pub mod persistence {
     pub use spacetimedb_engine::persistence::*;
+}
+
+pub mod files {
+    pub use spacetimedb_engine::files::*;
 }
 
 pub mod relational_db {
